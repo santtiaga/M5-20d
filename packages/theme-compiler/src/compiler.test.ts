@@ -13,6 +13,7 @@ import {
   fallbackMetrics,
   layoutLine,
   lintShader,
+  uniformVectors,
   SHADERS,
   textLayerGeometry,
   validateTheme,
@@ -187,8 +188,8 @@ describe('validateTheme', () => {
     expect(codes(sparse)).not.toContain('gauge.labels-overlap');
   });
 
-  it('treats the zones reported by other projects as hints only', () => {
-    // Inside the M-car box and the bottom strip, but clear of every factory zone.
+  it('treats the M-car boxes as hints, and warns about readings below the bottom strip', () => {
+    // Inside the M-car box but clear of every factory zone.
     const inBox = createComponent('value.digital', {
       id: 'in-m-box',
       x: 800,
@@ -199,15 +200,44 @@ describe('validateTheme', () => {
     const low = createComponent('value.digital', {
       id: 'low',
       x: 100,
-      y: 650,
+      y: 620,
       width: 300,
       height: 60,
     });
     const r = validateTheme(theme([inBox, low]));
-    const mine = [...r.errors, ...r.warnings, ...r.infos].filter(
-      (f) => f.componentId === 'in-m-box' || f.componentId === 'low',
+    const all = [...r.errors, ...r.warnings, ...r.infos];
+    expect(all.filter((f) => f.componentId === 'in-m-box' && f.code.startsWith('layout.'))).toEqual(
+      [],
     );
-    expect(mine.filter((f) => f.code.startsWith('layout.'))).toEqual([]);
+    expect(r.warnings.filter((f) => f.componentId === 'low').map((f) => f.code)).toEqual([
+      'layout.bottom-strip',
+    ]);
+  });
+
+  it('judges an arc by the part of its sweep it draws, not its box', () => {
+    // The box reaches y 860, but an arc over the top half ends at its centre (y 560).
+    const top = createComponent('gauge.arc', {
+      id: 'top-arc',
+      x: 660,
+      y: 260,
+      width: 600,
+      height: 600,
+      props: { startAngle: 180, sweepAngle: 180 },
+    });
+    const full = createComponent('gauge.arc', {
+      id: 'full-arc',
+      x: 100,
+      y: 260,
+      width: 500,
+      height: 500,
+      props: { startAngle: 135, sweepAngle: 270 },
+    });
+    const r = validateTheme(theme([top, full]));
+    const codes = (id: string) =>
+      [...r.warnings, ...r.infos].filter((f) => f.componentId === id).map((f) => f.code);
+    expect(codes('top-arc')).not.toContain('layout.bottom-strip');
+    // 135° to 405° is lowest at its ends, sin 45° below the centre: y 687, past the strip.
+    expect(codes('full-arc')).toContain('layout.bottom-strip');
   });
 
   it("doesn't let a theme relax a factory zone by reusing its id", () => {
@@ -279,7 +309,8 @@ describe('image memory budget', () => {
   const pic = (id: string, x: number) =>
     createComponent('image', { id, x, y: 240, width: 500, height: 400, props: { asset: 'a' } });
 
-  // Each 900×420 image is about 1.5 MiB; the warning starts at 9.6 MiB and the limit is 16 MiB.
+  // Each 900×420 image is about 1.4 MiB, which cluster-render charges twice (PROTOCOL.md, "Choosing a
+  // pixel format"); the warning starts at 9.6 MiB and the limit is 16 MiB.
   it('warns when images take much of the renderer memory and fails over the limit', () => {
     const big = (id: string) =>
       createComponent('image', {
@@ -291,12 +322,16 @@ describe('image memory budget', () => {
         props: { asset: 'a' },
       });
     expect(validateTheme(theme([pic('p1', 450)], { assets: { a: asset } })).errors).toEqual([]);
+    const fine = validateTheme(theme(['c1', 'c2'].map(big), { assets: { a: asset } }));
+    expect(fine.warnings.some((w) => w.code === 'budget.images')).toBe(false);
     const warned = validateTheme(
-      theme(['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'].map(big), { assets: { a: asset } }),
+      theme(['a1', 'a2', 'a3', 'a4'].map(big), { assets: { a: asset } }),
     );
     expect(warned.warnings.some((w) => w.code === 'budget.images')).toBe(true);
+    expect(warned.errors.some((e) => e.code === 'budget.images')).toBe(false);
+    // Six of them fit in 16 MiB counted once, not counted twice as the renderer does.
     const failed = validateTheme(
-      theme(Array.from({ length: 11 }, (_, i) => `b${i}`).map(big), { assets: { a: asset } }),
+      theme(Array.from({ length: 6 }, (_, i) => `b${i}`).map(big), { assets: { a: asset } }),
     );
     expect(failed.errors.some((e) => e.code === 'budget.images')).toBe(true);
   });
@@ -305,6 +340,29 @@ describe('image memory budget', () => {
 describe('shaders', () => {
   it('pass the static lint', () => {
     for (const [kind, src] of Object.entries(SHADERS)) expect(lintShader(src), kind).toEqual([]);
+  });
+
+  it('count uniform vectors as GLSL ES does, and stay near what a car has drawn', () => {
+    const src = [
+      'uniform vec4 u_a[8];',
+      'uniform float u_b;',
+      'uniform mat4 u_m;',
+      'uniform sampler2D u_t;',
+    ].join('\n');
+    expect(uniformVectors(src)).toBe(13);
+    // The shift lights' 39 drew on a car; nothing of ours should go past the lint's limit.
+    expect(uniformVectors(SHADERS.shiftlights)).toBe(39);
+    for (const src of Object.values(SHADERS)) expect(uniformVectors(src)).toBeLessThanOrEqual(39);
+  });
+
+  it('refuse a shader with too many uniform vectors or a loop left with break', () => {
+    const head = '#version 100\nprecision mediump float;\n';
+    expect(lintShader(head + 'uniform vec4 u_x[70];\nvoid main() {}')).toContain(
+      'takes 70 uniform vectors (max 48)',
+    );
+    expect(
+      lintShader(head + 'void main() { for (int i = 0; i < 4; i++) { if (i > 1) break; } }'),
+    ).toContain('leaves a loop with break');
   });
 });
 

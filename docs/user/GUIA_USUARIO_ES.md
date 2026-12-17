@@ -17,9 +17,9 @@ Los detalles están en `docs/user/INSTALL_MAC.md`.
 
 ## Pasos básicos
 
-1. Abre idv7lol Studio y elige una plantilla (Performance, Modern, Classic, Night Minimal, Rally
-   Dash, Supercar Track, Volt Runner), el ejemplo mínimo
-   o un lienzo vacío.
+1. Abre idv7lol Studio y elige una plantilla (las más nuevas primero: Giallo, un cuentarrevoluciones amarillo al centro, Map View, con ventana de mapa, Lily Pad, Supercar Track,
+   Neon Drive, Heritage 89, Volt Runner; luego Performance, Modern, Classic, Night Minimal, Rally
+   Dash), el ejemplo mínimo o un lienzo vacío.
 2. Arrastra un componente de la **Biblioteca** al lienzo, por ejemplo el _Tacómetro_.
 3. Muévelo arrastrando y cambia su tamaño con las asas blancas.
 4. En el **Inspector** cambia colores, marcas, aguja… Revisa también la **Señal**: el tacómetro
@@ -46,10 +46,19 @@ Los detalles están en `docs/user/INSTALL_MAC.md`.
   selección múltiple, y arrastrar sobre un área vacía dibuja un marco de selección. La barra
   flotante alinea y distribuye, y Ctrl+G agrupa. El ajuste (snap) engancha a la cuadrícula y a los
   bordes y centros de otros componentes (guías magenta).
+- **Aguja sobre una foto** (botón de mira en la barra del lienzo): pone una aguja sobre una esfera
+  que es solo una imagen. Haz clic en el centro de la esfera, luego donde la aguja marca el valor
+  más bajo y luego donde marca el más alto. Elige la señal, su rango y el sentido, y **Crear la
+  aguja** agrega un indicador circular que es solo la aguja, del tamaño y el giro de la esfera.
 - **Zonas reservadas** (botón ▦): en naranja, las zonas donde el cluster de fábrica dibuja encima
   (cubierta superior con testigos, marco de la marcha a la derecha, caja eDrive, franja inferior
   de testigos). En rojo, las esquinas del vidrio, donde no se ve nada. En azul, la ventana del
   mapa de serie, que es solo informativa. No pongas información esencial en las zonas de fábrica.
+  En el auto el diseño termina en y 646, para que se vea la franja inferior propia del auto
+  (marcha, modo de manejo, autonomía, hora, temperatura exterior): algunos KOMBI, entre ellos los
+  de los autos M, dejan recuadros negros encima de un diseño que la tapa, hasta reiniciar la
+  unidad. Lo que quede por debajo se recorta. El ajuste **Bottom strip > Covered by the layout** de
+  la app del auto lo dibuja completo.
 - El **Inspector** (derecha) muestra nombre, posición, tamaño, rotación, ancla y opacidad. Además
   tiene **Señal** (señal del catálogo, unidad, rango, suavizado y qué mostrar si no hay dato:
   guiones, ocultar, último valor o cero), **Propiedades** del tipo de componente, **Mostrar solo
@@ -60,10 +69,17 @@ Los detalles están en `docs/user/INSTALL_MAC.md`.
 - Las **Paletas** son conjuntos de colores. Tokens obligatorios: `background`, `surface`, `text`,
   `text-muted`, `accent`, `track`, `success`, `warning`, `danger`. Puedes asignar una paleta a
   cada modo de manejo (ECO PRO, COMFORT, SPORT, SPORT+…) y en el auto la paleta cambia sola.
+- **Opciones del tema** (al final de Paletas; desde la 0.2.2): lo que el conductor podrá
+  elegir en los ajustes de la app del auto, como colores, fondo o qué dato va en cada casilla.
+- **Capa de depuración** (botón del insecto en la barra del lienzo; desde la 0.2.2): muestra
+  la caja, el id y las capas de cada componente, y los valores en vivo del que selecciones.
+- **Aguja predictiva** (en el Inspector, para agujas y barras; desde la 0.2.2): entre lecturas
+  lentas la aguja sigue al último ritmo y luego vuelve al dato real. Viene apagada.
 - El **Simulador** (abajo) corre un escenario o el control manual (acelerador, freno, palanca,
   modo de caja, marcha manual, modo de manejo, crucero, temperatura exterior, encendido,
   direccionales). En la tabla de señales, ✎ fuerza un valor y ⚡ hace que la señal falte, para
-  revisar los fallbacks. _Pérdida de comunicación_ congela todo.
+  revisar los fallbacks. _Pérdida de comunicación_ congela todo. **Abrir trayecto grabado**
+  (desde la 0.2.2) reproduce un manejo que grabó la app del auto.
 - La **Validación** corre sola mientras editas. Haz clic en un hallazgo para seleccionar el
   componente.
 - **Animación**: clips con duración, curva, repetición y pistas con fotogramas clave. En el auto,
@@ -120,18 +136,33 @@ Necesitas idv7lol 0.2.0 o más nuevo instalado en el auto.
    (USB)**. Elige tu memoria USB: el tema se guarda en `idv7lol/themes/` dentro de ella.
 2. Con la app idv7lol abierta en el auto, conecta la memoria. En unos segundos la app encuentra el
    tema, lo revisa y lo instala. En su pantalla te dice qué instaló o por qué rechazó un archivo.
-3. Pulsa **Next theme** hasta que aparezca tu tema. El tablero no cambia hasta que lo eliges.
-4. Para borrarlo, muéstralo y pulsa **Remove USB theme**. Los temas que vienen con la app no se borran. Si el
-   archivo sigue en la memoria, se vuelve a instalar la próxima vez que la conectes.
+3. Pulsa **Theme** hasta que aparezca tu tema. El tablero no cambia hasta que lo eliges.
+4. Para borrarlo, muéstralo y elige **Settings > Theme from USB on show > Remove it from the car**.
+   Los temas que vienen con la app no se borran. Si el archivo sigue en la memoria, se vuelve a
+   instalar la próxima vez que la conectes.
 
 La app revisa cada tema antes de instalarlo y los paquetes no traen código gráfico propio. Caben
 hasta 20 temas. Esto todavía no se ha probado en un auto.
 
+## Novedades de la app del auto 0.2.35
+
+Todavía no se han probado en un auto.
+
+- **Un tema por modo de manejo.** En Settings eliges qué tema va con cada modo, o _BMW original_
+  para ver el tablero de fábrica. El modo debe durar 6 segundos, y hay al menos 20 entre cambios.
+- **Try 10 s**, en la pestaña Themes: prueba un tema 10 segundos con el auto estacionado.
+- **Theme options**, en Settings: las opciones que trae el tema. Modern tiene tres.
+- **Record drives**, en Settings, apagado de fábrica: graba los datos del auto y los copia a
+  `idv7lol/recordings/` en una USB que tenga la carpeta `idv7lol`.
+- **Check Control pop-ups**: deja libre el lugar de los avisos de BMW mientras se muestran.
+- Si no se dibuja nada, la pantalla de la app dice por qué.
+
 ## Compartir tu tema con la comunidad
 
 No necesitas un auto para diseñar ni para compartir. Haz clic en una parte vacía del lienzo y
-llena **Datos del tema** en el Inspector: nombre, un id propio, tu nombre como autor y una
-descripción. Luego **Archivo > Compartir con la comunidad…** revisa que no haya errores, guarda el
+llena **Datos del tema** en el Inspector: nombre, un id propio, tu nombre como autor, el
+auto para el que se hace (desde la 0.2.3; elige Híbrido enchufable si muestra la batería híbrida)
+y una descripción. Luego **Archivo > Compartir con la comunidad…** revisa que no haya errores, guarda el
 tema (`<id>.idv7theme.json`) y una imagen (`<id>.png`) en la carpeta que elijas y abre el
 formulario de GitHub en el navegador. Adjunta ahí los dos archivos. El Studio no sube nada por su
 cuenta.
@@ -163,5 +194,6 @@ detalles están en `docs/user/DEPLOYMENT.md`.
 
 Al agregar la fuente `ALMSTRA/idv7lol` en MGU Store sirven dos canales: **Releases**, el que el
 Store elige primero, que instala un paquete ya armado (todavía no probado en un auto), o **Branch**
-con `main`, que arma la app en el auto con el código más reciente (ya probado). El canal Tags no
-muestra idv7lol, porque ignora las versiones preliminares como `v0.2.0-beta.3`.
+con `main`, que arma la app en el auto con el código más reciente (ya probado). El canal Tags arma
+la versión con etiqueta más nueva (desde `v0.2.1`) y no se mueve hasta la siguiente; no se ha
+probado en un auto.

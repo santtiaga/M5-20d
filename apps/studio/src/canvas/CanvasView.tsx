@@ -7,7 +7,9 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   AlignVerticalDistributeCenter,
+  Bug,
   CarFront,
+  Crosshair,
   Grid3x3,
   Group,
   Info,
@@ -22,7 +24,15 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CarPreview } from '../preview/CarPreview.js';
 import { usePiecesStore } from '../lib/savedPieces.js';
-import type { Component, Theme } from '@idv7lol/theme-schema';
+import {
+  ThemeSchema,
+  UNIT_SYSTEMS,
+  applyThemeOptions,
+  convertThemeUnits,
+  type Component,
+  type Theme,
+  type UnitSystem,
+} from '@idv7lol/theme-schema';
 import {
   EngineState,
   ThemeEngine,
@@ -37,6 +47,9 @@ import { useUiStore } from '../store/ui.js';
 import { simulator, useSimStore } from '../store/sim.js';
 import { libraryEntry } from '../lib/componentLibrary.js';
 import { placeLibraryEntry } from '../lib/libraryActions.js';
+import { useCalibrateStore } from '../lib/calibrate.js';
+import { CalibrateBanner, drawCalibration } from './CalibrateBanner.js';
+import { drawDebugOverlay } from './debugOverlay.js';
 import { useT } from '../i18n/index.js';
 import { perf } from '../lib/perf.js';
 import { openCanvasMenu } from '../lib/contextMenus.js';
@@ -122,6 +135,31 @@ function applyRects(
   return { ...theme, components: walk(theme.components) };
 }
 
+/** The theme as the preview's units show it; the last one is kept, a frame draws it again. */
+let unitsCache: { source: Theme; units: UnitSystem; shown: Theme } | null = null;
+function inUnits(theme: Theme, units: UnitSystem): Theme {
+  if (units === 'metric') return theme;
+  if (!unitsCache || unitsCache.source !== theme || unitsCache.units !== units)
+    unitsCache = {
+      source: theme,
+      units,
+      shown: convertThemeUnits(theme, UNIT_SYSTEMS[units]).theme,
+    };
+  return unitsCache.shown;
+}
+
+/** The theme with the options the preview picked (OptionsPanel); the last one is kept. */
+let optionsCache: { source: Theme; choices: Record<string, string>; shown: Theme } | null = null;
+function withOptions(theme: Theme, choices: Record<string, string>): Theme {
+  if (!theme.options?.length) return theme;
+  if (!optionsCache || optionsCache.source !== theme || optionsCache.choices !== choices) {
+    const r = ThemeSchema.safeParse(applyThemeOptions(theme, choices));
+    // a value that does not parse yet (being edited) shows the theme as drawn
+    optionsCache = { source: theme, choices, shown: r.success ? r.data : theme };
+  }
+  return optionsCache.shown;
+}
+
 export function CanvasView(): JSX.Element {
   perf.canvasRenders += 1;
   const t = useT();
@@ -147,11 +185,13 @@ export function CanvasView(): JSX.Element {
       snap: s.snap,
       showRulers: s.showRulers,
       carPreview: s.carPreview,
+      debugOverlay: s.debugOverlay,
       toggle: s.toggle,
     })),
   );
   const running = useSimStore((s) => s.running);
   const editingText = useUiStore((s) => s.editingText);
+  const calibrating = useCalibrateStore((s) => s.active);
 
   // Read at use, so edits and drags never re-render this component.
   const themeRef = useMemo(
@@ -216,8 +256,12 @@ export function CanvasView(): JSX.Element {
       if (useSimStore.getState().running) simulator.tick(now);
       const frameStart = now;
       const v = viewRef.current;
-      const th = themeRef.current;
       const uiState = useUiStore.getState();
+      // drawn in the units picked for the preview; the theme being edited stays as it is
+      const th = inUnits(
+        withOptions(themeRef.current, uiState.previewOptions),
+        uiState.previewUnits,
+      );
       engine.state.manualPalette = uiState.previewPalette;
 
       // Nothing to draw behind the full-window image editor.
@@ -250,8 +294,12 @@ export function CanvasView(): JSX.Element {
           images: imageResolver,
           showReservedZones: uiState.showZones,
           showBounds: uiState.showBounds,
+          // a selected alert shows whatever its condition, so it can be designed
+          showAlert: selectedAlert(th, useProjectStore.getState().selection),
         });
       }
+      if (uiState.debugOverlay)
+        drawDebugOverlay(ctx, th, selectionRef.current, engine.state, v.zoom);
       ctx.restore();
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -268,6 +316,7 @@ export function CanvasView(): JSX.Element {
         modeRef.current,
         guidesRef.current,
       );
+      drawCalibration(ctx, v, useCalibrateStore.getState().points);
       perf.frames += 1;
       perf.renderMs += performance.now() - frameStart;
     };
@@ -293,6 +342,13 @@ export function CanvasView(): JSX.Element {
       return;
     }
     if (e.button !== 0) return;
+    // "Needle on a photo": clicks are the dial's centre, first and last mark
+    const cal = useCalibrateStore.getState();
+    if (cal.active) {
+      const p = toLayout(v, sx, sy);
+      cal.add({ x: Math.round(p.x), y: Math.round(p.y) });
+      return;
+    }
     const th = themeRef.current;
     const sel = selectionRef.current;
     const geo = selectionGeometry(th, sel);
@@ -643,9 +699,10 @@ export function CanvasView(): JSX.Element {
     >
       {ui.carPreview && <CarPreview view={view} editorEngine={engine} />}
       {editingText && <TextEditor id={editingText} view={view} />}
+      <CalibrateBanner />
       <canvas
         ref={canvasRef}
-        style={{ cursor }}
+        style={{ cursor: calibrating ? 'crosshair' : cursor }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -655,6 +712,17 @@ export function CanvasView(): JSX.Element {
         onContextMenu={onContextMenu}
       />
       <div className="canvas-toolbar">
+        <button
+          className={`icon ${calibrating ? 'active' : ''}`}
+          title={t('calibrate.title')}
+          onClick={() =>
+            calibrating
+              ? useCalibrateStore.getState().cancel()
+              : useCalibrateStore.getState().start()
+          }
+        >
+          <Crosshair size={15} />
+        </button>
         <button
           className={`icon ${ui.showZones ? 'active' : ''}`}
           title={t('canvas.zones')}
@@ -689,6 +757,13 @@ export function CanvasView(): JSX.Element {
           onClick={() => ui.toggle('carPreview')}
         >
           <CarFront size={15} />
+        </button>
+        <button
+          className={`icon ${ui.debugOverlay ? 'active' : ''}`}
+          title={t('canvas.debug')}
+          onClick={() => ui.toggle('debugOverlay')}
+        >
+          <Bug size={15} />
         </button>
         <span className="sep" style={{ width: 1, background: 'var(--border)', margin: '0 4px' }} />
         <button
@@ -1055,4 +1130,11 @@ function TextEditor({ id, view }: { id: string; view: View }): JSX.Element | nul
       }}
     />
   );
+}
+
+/** The alert selected on its own, if any: the canvas shows it whatever its condition. */
+function selectedAlert(theme: Theme, selection: readonly string[]): string | undefined {
+  if (selection.length !== 1) return undefined;
+  const c = findComponent(theme.components, selection[0]!);
+  return c?.type === 'alert' ? c.id : undefined;
 }

@@ -1,7 +1,10 @@
 import {
   REQUIRED_PALETTE_TOKENS,
+  MAP_MIN_SIZE,
   getDisplayProfile,
   parseTheme,
+  resolveTextStyles,
+  unknownTextStyles,
   type Binding,
   type Color,
   type Component,
@@ -25,6 +28,7 @@ import {
   sameDimension,
 } from '@idv7lol/vehicle-signals';
 import { buildPieces } from './pieces.js';
+import { checkOptions, themeWithChoices } from './options.js';
 import { lintShader, SHADERS } from './glsl.js';
 import { missingGlyphs } from './font/glyphs.js';
 import type { Finding, ValidationReport } from './types.js';
@@ -39,6 +43,7 @@ const INFORMATIVE_TYPES = new Set<Component['type']>([
   'clock',
   'telltale',
   'status.panel',
+  'alert',
 ]);
 
 /** A gauge's range as the engine works it out: the binding's, else the signal's in the shown unit. */
@@ -102,6 +107,26 @@ function fillColor(f: Fill | undefined): Color | undefined {
 }
 
 /** Validate a theme document (parsed or raw JSON object). */
+/**
+ * The lowest y a component draws at: its box, or for an arc the lowest point of its sweep (an arc
+ * is inscribed in its box, angles clockwise from 3 o'clock).
+ */
+function drawnBottom(absY: number, c: Component): number {
+  if (c.type !== 'gauge.arc' && c.type !== 'arc') return absY + c.height;
+  const r = Math.min(c.width, c.height) / 2;
+  const { startAngle, sweepAngle } = c.props;
+  let low = -1;
+  for (let i = 0; i <= 64; i++) {
+    const a = ((startAngle + (sweepAngle * i) / 64) * Math.PI) / 180;
+    low = Math.max(low, Math.sin(a));
+  }
+  // 90° (straight down) within the sweep
+  const rel = (((90 - startAngle) % 360) + 360) % 360;
+  const relNeg = (((startAngle - 90) % 360) + 360) % 360;
+  if ((sweepAngle >= 0 && rel <= sweepAngle) || (sweepAngle < 0 && relNeg <= -sweepAngle)) low = 1;
+  return absY + c.height / 2 + r * low;
+}
+
 export function validateTheme(doc: unknown): ValidationReport {
   const out = new Collector();
   const parsed = parseTheme(doc);
@@ -109,7 +134,21 @@ export function validateTheme(doc: unknown): ValidationReport {
     for (const i of parsed.issues) out.error(`schema.${i.code}`, i.message, { path: i.path });
     return finish(out);
   }
-  const theme = parsed.theme;
+  // options inside the theme: each value checked; the rest of the checks see every default
+  const optionFindings = checkOptions(parsed.theme);
+  out.findings.push(...optionFindings);
+  const withDefaults = themeWithChoices(parsed.theme, {});
+  if (!withDefaults.ok) return finish(out);
+  // texts that use a named style follow it; a name the theme lacks is reported
+  const theme = resolveTextStyles(withDefaults.theme);
+  for (const id of unknownTextStyles(theme))
+    out.warning(
+      'text.style-unknown',
+      `A text uses the style "${id}", which the theme doesn't have.`,
+      {
+        hint: 'Pick another style or detach it in the Inspector.',
+      },
+    );
   const profile = getProfile(theme.vehicleProfile);
   const display = getDisplayProfile(theme.target.display);
 
@@ -349,11 +388,11 @@ export function validateTheme(doc: unknown): ValidationReport {
         );
       } else {
         const { min, max } = bindingRange(c.binding);
-        if (
-          !(min < c.props.scale.value1 &&
-            c.props.scale.value1 < c.props.scale.value2 &&
-            c.props.scale.value2 < max)
-        )
+        if (!(
+          min < c.props.scale.value1 &&
+          c.props.scale.value1 < c.props.scale.value2 &&
+          c.props.scale.value2 < max
+        ))
           out.error(
             'gauge.scale-range',
             `Scale breakpoints of "${cid}" must lie strictly inside the binding range ${min}..${max}.`,
@@ -455,10 +494,96 @@ export function validateTheme(doc: unknown): ValidationReport {
       );
   }
 
+  // The car app ends the layout at the cluster's own bottom strip by default: drawn over it, some
+  // KOMBIs (M cars among them) leave black boxes over the layout until the head unit restarts.
+  const strip = display?.reservedZones.find((z) => z.id === 'bottom-strip');
+  if (strip) {
+    for (const f of flat) {
+      const c = f.component;
+      if (c.type === 'group' || !c.visible || c.rotation) continue;
+      if (drawnBottom(f.absY, c) <= strip.y) continue;
+      if (INFORMATIVE_TYPES.has(c.type))
+        out.warning(
+          'layout.bottom-strip',
+          `"${c.id}" reaches below y ${strip.y}; by default the car shows its own bottom strip there and cuts the layout off.`,
+          {
+            componentId: c.id,
+            hint: `Keep readings above y ${strip.y}. The car app's setting Bottom strip > Covered by the layout draws it whole, but some cars then show black boxes.`,
+          },
+        );
+      else
+        out.info(
+          'layout.bottom-strip-decor',
+          `"${c.id}" reaches below y ${strip.y}; by default the car cuts it off there so the cluster's own bottom strip shows.`,
+          { componentId: c.id },
+        );
+    }
+  }
+
+  // --- the map window: the car's renderer hosts one map, in a window of at least 64x32
+  {
+    const maps = flat.filter((f) => f.component.type === 'map' && f.component.visible);
+    for (const f of maps.slice(1))
+      out.error(
+        'map.multiple',
+        `"${f.component.id}" is a second map window; the car shows one map.`,
+        {
+          componentId: f.component.id,
+          hint: 'Keep one map window in the theme.',
+        },
+      );
+    for (const f of maps) {
+      const c = f.component;
+      if (c.width < MAP_MIN_SIZE.width || c.height < MAP_MIN_SIZE.height)
+        out.error(
+          'map.small',
+          `"${c.id}" is ${Math.round(c.width)}x${Math.round(c.height)}; the car draws no map smaller than ${MAP_MIN_SIZE.width}x${MAP_MIN_SIZE.height}.`,
+          { componentId: c.id },
+        );
+      if (
+        f.absX < 0 ||
+        f.absY < 0 ||
+        f.absX + c.width > theme.layout.width ||
+        f.absY + c.height > theme.layout.height
+      )
+        out.error(
+          'map.outside',
+          `"${c.id}" must be inside the layout; the car refuses a map window that is not.`,
+          {
+            componentId: c.id,
+          },
+        );
+    }
+    if (maps.length)
+      out.info(
+        'map.needs',
+        'The map window shows a map only while another app draws one on the cluster (Waze, Android Auto or CarPlay maps through waze-on-cluster) and cluster-render is 0.8.2 or newer; otherwise it shows its fill.',
+        { componentId: maps[0]!.component.id },
+      );
+  }
+
   // --- compiler mapping: layer budget and shader sanity
   const build = buildPieces(theme);
   out.findings.push(...build.findings);
   const layers = build.pieces.length + build.images.length;
+  // The car app refuses a package with a layer far outside the panel (usb_themes.js `inside`):
+  // a gauge on a very large circle, of which only a slice shows, is such a layer.
+  {
+    const W = theme.layout.width;
+    const H = theme.layout.height;
+    const far = new Set<string>();
+    for (const p of [...build.pieces, ...build.images])
+      if (p.x < -W || p.y < -H || p.x + p.w > 2 * W || p.y + p.h > 2 * H) far.add(p.componentId);
+    for (const id of far)
+      out.error(
+        'layout.too-large',
+        `"${id}" needs a layer that reaches more than a panel's size outside the layout; the car refuses the theme.`,
+        {
+          componentId: id,
+          hint: 'Make its box smaller: a smaller circle with a wider sweep draws the same arc.',
+        },
+      );
+  }
   if (layers > RENDERER_LIMITS.layersPerApp)
     out.error(
       'budget.layers',
@@ -472,19 +597,32 @@ export function validateTheme(doc: unknown): ValidationReport {
     );
   if (layers === 0) out.warning('budget.empty', 'The theme has no visible components.');
   const atlasBytes = new Set(Object.values(theme.fonts).map((f) => f.family)).size * 344_064;
+  // Animations, custom icons and needle pictures are each an asset; one more is the glyph atlas.
   const sprites = build.images.filter((i) => i.sprite).length;
-  // One asset is the glyph atlas of the text.
-  if (sprites + 1 > RENDERER_LIMITS.assetsPerClient) {
+  const textures = build.pieces.filter((p) => p.texture).length;
+  if (sprites + textures + 1 > RENDERER_LIMITS.assetsPerClient) {
     out.error(
       'budget.assets',
-      `${sprites} animations are placed but the car allows ${RENDERER_LIMITS.assetsPerClient - 1}.`,
-      { hint: 'Remove some animations from the layout.' },
+      `${sprites} animations and ${textures} custom icons or needle pictures are placed but the car allows ${RENDERER_LIMITS.assetsPerClient - 1} together.`,
+      { hint: 'Remove some animations, custom icons or needle pictures from the layout.' },
     );
   }
-  const imageBytes = build.images.reduce((sum, i) => sum + i.iw * i.ih * 4, 0);
-  if (imageBytes > 0) {
+  // cluster-render charges image layers and uncompressed assets twice their size against its
+  // pixel memory, compressed assets once (PROTOCOL.md, "Choosing a pixel format"): pictures and
+  // glyph atlases twice, animations (etc2rgba, a byte a pixel) once.
+  const imageBytes = build.images.reduce(
+    (sum, i) => sum + (i.format === 'etc2rgba' ? i.iw * i.ih : 2 * i.iw * i.ih * 4),
+    0,
+  );
+  // pictures pieces sample: uncompressed assets, charged twice
+  const textureBytes = build.pieces.reduce(
+    (sum, p) =>
+      sum + (p.texture ? 2 * p.texture.w * p.texture.h * (p.texture.format === 'r8' ? 1 : 4) : 0),
+    0,
+  );
+  if (imageBytes + textureBytes > 0) {
     const mib = (n: number) => (n / (1024 * 1024)).toFixed(1);
-    const total = imageBytes + atlasBytes;
+    const total = imageBytes + textureBytes + 2 * atlasBytes;
     const limit = RENDERER_LIMITS.pixelMemoryBytes;
     if (total > limit) {
       out.error(
@@ -551,6 +689,9 @@ function* literalTexts(c: Component): Generator<string> {
     case 'indicator.gear':
       for (const v of Object.values(c.props.mapping)) yield v;
       break;
+    case 'alert':
+      yield c.props.text;
+      break;
   }
 }
 
@@ -566,6 +707,8 @@ function textColorOf(c: Component): Color | undefined {
       return c.props.style.color;
     case 'status.panel':
       return c.props.valueStyle.color;
+    case 'alert':
+      return c.props.style.color;
     case 'gauge.arc':
       return c.props.labels.show ? c.props.labels.style.color : undefined;
     default:

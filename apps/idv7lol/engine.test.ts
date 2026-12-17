@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { compileTheme } from '@idv7lol/theme-compiler';
+import { gzipSync } from 'node:zlib';
+import { buildThemePackage, compileTheme, encodeThemePackage } from '@idv7lol/theme-compiler';
 import { bakeFamily, decodePng, encodePng } from '@idv7lol/theme-compiler/node';
 import { createComponent, createEmptyTheme } from '@idv7lol/theme-schema';
 import type { CompiledTheme } from '@idv7lol/theme-compiler';
 
 const require = createRequire(import.meta.url);
+const { readPackage } = require('./usb_themes.js') as {
+  readPackage(buf: Buffer, opts: Record<string, unknown>): unknown;
+};
 // The MGU app is CommonJS for Node 8; load it as the head unit would.
 interface Engine {
   shown: boolean;
@@ -22,13 +26,31 @@ interface LineLayout {
   centres: number[];
   width: number;
 }
-const { ClusterEngine } = require('./engine.js') as {
+const { ClusterEngine, mapScale } = require('./engine.js') as {
   ClusterEngine: new (o: Record<string, unknown>) => Engine;
+  mapScale: (n: number, scale?: number[]) => number;
 };
-const { SignalStore, driveModeOf, transmissionModeOf, programModeOf, gearboxModeOf, gearOf, stageOf, selectionOf, GEAR_TEXT } = require('./signals.js') as {
+const {
+  SignalStore,
+  driveModeOf,
+  transmissionModeOf,
+  programModeOf,
+  gearboxModeOf,
+  gearOf,
+  stageOf,
+  selectionOf,
+  boostOf,
+  GEAR_TEXT,
+} = require('./signals.js') as {
   SignalStore: new () => Store;
   driveModeOf: (raw: unknown) => string | null;
-  transmissionModeOf: (raw: unknown) => string | null;\n  programModeOf: (raw: unknown) => string | null;\n  gearboxModeOf: (raw: unknown) => string | null;\n  gearOf: (raw: unknown) => number | undefined;\n  stageOf: (raw: unknown) => string | undefined;\n  selectionOf: (raw: unknown) => { stage?: string; gear: number } | undefined;
+  transmissionModeOf: (raw: unknown) => string | null;
+  programModeOf: (raw: unknown) => string | null;
+  gearboxModeOf: (raw: unknown) => string | null;
+  gearOf: (raw: unknown) => number | undefined;
+  stageOf: (raw: unknown) => string | undefined;
+  selectionOf: (raw: unknown) => { stage?: string; gear: number } | undefined;
+  boostOf: (raw: unknown) => number | null;
   GEAR_TEXT: (gear: unknown, stage: unknown) => string | null;
 };
 const { layoutLine, formatNumber } = require('./text.js') as {
@@ -145,6 +167,48 @@ function setup(opts: { enabled?: boolean; live?: boolean; theme?: CompiledTheme 
 }
 
 describe('MGU engine', () => {
+  // A needle bound with the "last" fallback has no value once its signal is stale. That went on
+  // as an angle of NaN, which stuck: the needle never moved again when the signal came back.
+  it('moves a needle again after its signal was gone, with the "last" fallback', () => {
+    const doc = createEmptyTheme({ id: 'needle-last', name: 'Needle last' });
+    doc.components.push(
+      createComponent('rect', {
+        id: 'bg',
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 720,
+        props: { fill: '#000000' },
+      }),
+      createComponent('gauge.arc', {
+        id: 'revs',
+        x: 760,
+        y: 160,
+        width: 400,
+        height: 400,
+        binding: { signal: 'engine.rpm', min: 0, max: 8000, fallback: 'last' },
+        props: { needle: { show: true }, fill: { show: false } },
+      }),
+    );
+    const result = compileTheme(doc, {
+      fonts: { sans: { pixels: baked.pixels, metrics: baked.metrics } },
+    });
+    expect(result.report.errors).toEqual([]);
+    const t = setup({ theme: result.compiled as CompiledTheme });
+    t.feed({ 'engine.rpm': 2000 });
+    t.advance(1500);
+    const angles = () => t.client.uniforms('u_angle').map((o) => (o.v as number[])[0]!);
+    expect(angles().at(-1)).toBeCloseTo(135 + 270 * 0.25, 1);
+    // nothing for five seconds: the value is stale, the needle stays
+    t.advance(5000);
+    expect(angles().every((a) => Number.isFinite(a))).toBe(true);
+    const before = angles().length;
+    t.feed({ 'engine.rpm': 6000 });
+    t.advance(1500);
+    expect(angles().length).toBeGreaterThan(before);
+    expect(angles().at(-1)).toBeCloseTo(135 + 270 * 0.75, 1);
+  });
+
   it('drops what it built and stays off when a theme fails halfway, without retrying', () => {
     const broken = structuredClone(compiled);
     const bad = broken.pieces[Math.floor(broken.pieces.length / 2)]!;
@@ -273,6 +337,341 @@ describe('MGU engine', () => {
   });
 });
 
+describe('when the layout goes up', () => {
+  function make(o: { hold?: () => string | null; settleMs?: number } = {}) {
+    let now = 100_000;
+    const client = new FakeClient();
+    const lines: string[] = [];
+    const engine = new ClusterEngine({
+      client,
+      log: { info: (m: string) => lines.push(m), warn: (m: string) => lines.push(m) },
+      theme: compiled,
+      fonts,
+      signals: new SignalStore(),
+      enabled: () => true,
+      live: () => true,
+      sweep: () => false,
+      now: () => now,
+      paletteId: () => 'night',
+      ...o,
+    });
+    const at = (t: number) => {
+      now = 100_000 + t;
+      engine.tick();
+    };
+    return { engine, client, lines, at };
+  }
+
+  it('waits until it has been wanted for the settle time without a break', () => {
+    let live = true;
+    const t = make({ settleMs: 1200 });
+    (t.engine as unknown as { live: () => boolean }).live = () => live;
+    t.at(0);
+    t.at(700);
+    expect(t.engine.shown).toBe(false);
+    live = false; // a service dropped out while the car comes up (after the grace time)
+    t.at(2300);
+    live = true;
+    t.at(2400);
+    t.at(3500);
+    expect(t.engine.shown).toBe(false); // 1100 ms since it came back
+    t.at(3700);
+    expect(t.engine.shown).toBe(true);
+  });
+
+  it('keeps off while the car is off or switching off, and puts up nothing new while it starts', () => {
+    let hold: string | null = 'drop';
+    const t = make({ hold: () => hold });
+    t.at(0);
+    expect(t.engine.shown).toBe(false);
+    hold = 'wait'; // drive readiness starting
+    t.at(100);
+    expect(t.engine.shown).toBe(false);
+    hold = null; // ready to drive
+    t.at(200);
+    expect(t.engine.shown).toBe(true);
+    hold = 'wait'; // a state it can't name while shown: stays
+    t.at(300);
+    expect(t.engine.shown).toBe(true);
+    hold = 'drop'; // switching off
+    t.at(400);
+    expect(t.engine.shown).toBe(false);
+    expect(t.client.layers.size).toBe(0);
+    expect(t.lines.some((l) => /car state: switched off/.test(l))).toBe(true);
+  });
+
+  it('logs each change of the target', () => {
+    const t = make();
+    t.client.emit('target', 'panel', 'shown', '', '');
+    t.client.emit('target', 'panel', 'shown', '', '');
+    t.client.emit('target', 'panel', 'waiting', 'hmi', 'speech dialog');
+    t.client.emit('target', 'hud', 'shown', '', '');
+    expect(t.lines.filter((l) => l.startsWith('target '))).toEqual([
+      'target panel: shown',
+      'target panel: waiting (hmi): speech dialog',
+    ]);
+  });
+});
+
+describe('pictures of your own', () => {
+  it('draws a custom icon as a mask and a needle from a picture, on the car and over USB', () => {
+    // a 4x4 icon: an opaque cross on a clear background; a 10x2 needle picture
+    const icon = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < 4; i++) {
+      icon.set([255, 255, 255, 255], (i * 4 + 1) * 4);
+      icon.set([255, 255, 255, 255], (1 * 4 + i) * 4);
+    }
+    const needle = new Uint8Array(10 * 2 * 4).fill(200);
+    const theme = createEmptyTheme({ id: 'pics', name: 'Pics' });
+    const asset = (png: Uint8Array, w: number, h: number) => ({
+      type: 'image' as const,
+      data: `data:image/png;base64,${Buffer.from(png).toString('base64')}`,
+      width: w,
+      height: h,
+    });
+    const iconPng = encodePng(4, 4, icon);
+    const needlePng = encodePng(10, 2, needle);
+    const doc = {
+      ...theme,
+      assets: { mark: asset(iconPng, 4, 4), stick: asset(needlePng, 10, 2) },
+      components: [
+        createComponent('telltale', {
+          id: 'mine',
+          x: 600,
+          y: 200,
+          width: 40,
+          height: 40,
+          binding: { signal: 'light.high.beam' },
+          props: { icon: 'custom', asset: 'mark', onColor: '$accent', offColor: '$track' },
+        }),
+        createComponent('gauge.arc', {
+          id: 'dial',
+          x: 800,
+          y: 150,
+          width: 300,
+          height: 300,
+          binding: { signal: 'vehicle.speed', min: 0, max: 200 },
+          props: { needle: { show: true, image: 'stick', length: 0.8, tail: 0.1 } },
+        }),
+      ],
+    };
+    const result = compileTheme(doc, {
+      images: { mark: decodePng(iconPng), stick: decodePng(needlePng) },
+    });
+    expect(result.report.errors).toEqual([]);
+    const c = result.compiled!;
+    const mask = c.pieces.find((p) => p.key === 'mine')!;
+    expect(mask).toMatchObject({
+      shader: 'mask',
+      texture: { format: 'r8', w: 40, h: 40, sampler: 'u_mask' },
+    });
+    const pic = c.pieces.find((p) => p.key === 'dial:needle')!;
+    expect(pic.shader).toBe('needle-image');
+    // 150 px of radius: 15 px of tail and 120 of length; a 10x2 picture -> 27 px tall
+    expect(pic.statics['u_nrect']).toEqual([15, 120, 13.5, 0]);
+    expect(pic.texture).toMatchObject({ format: 'rgba8', w: 135, h: 27, sampler: 'u_tex' });
+    const maskFile = result.files.find((f) => f.path === mask.texture!.file)!.data as Uint8Array;
+    expect(maskFile.length).toBe(40 * 40);
+    expect(Math.max(...maskFile)).toBeGreaterThan(240); // the cross is lit (scaled up 10x)
+    expect(maskFile[0]).toBe(0); // the clear corner is not
+    expect(c.shaders['mask']).toContain('u_mask');
+    expect(c.shaders['needle-image']).toContain('u_nrect');
+
+    // the car app makes an asset per picture and binds it
+    const files = new Map(result.files.map((f) => [f.path, f.data]));
+    const client = new FakeClient();
+    const engine = new ClusterEngine({
+      client,
+      log: quiet,
+      theme: c,
+      fonts: {},
+      signals: new SignalStore(),
+      enabled: () => true,
+      live: () => true,
+      sweep: () => false,
+      now: () => 1000,
+      paletteId: () => 'night',
+      loadImage: (img: { file: string }) => Buffer.from(files.get(img.file) as Uint8Array),
+    });
+    engine.tick();
+    const assets = client.ops.filter((o) => o.op === 'asset');
+    expect(assets.map((a) => [a.format, a.w, a.h])).toEqual([
+      ['r8', 40, 40],
+      ['rgba8', 135, 27],
+    ]);
+    const binds = client.ops.filter((o) => o.op === 'bind').map((o) => o.sampler);
+    expect(binds).toEqual(expect.arrayContaining(['u_mask', 'u_tex']));
+
+    // and a USB package carries them
+    const pkg = buildThemePackage(result, { now: () => new Date('2026-11-14T00:00:00Z') });
+    expect(Object.keys(pkg.images).sort()).toEqual([mask.texture!.file, pic.texture!.file].sort());
+    const read = readPackage(gzipSync(Buffer.from(encodeThemePackage(pkg))), {
+      appVersion: '0.3.0',
+      shaders: c.shaders,
+      fonts: ['sans'],
+    }) as { images: Record<string, Buffer> };
+    expect(read.images[mask.texture!.file]!.length).toBe(40 * 40);
+  });
+});
+
+describe('alerts', () => {
+  it('show the highest priority alert whose condition holds, and blink one that flashes', () => {
+    const theme = createEmptyTheme({ id: 'alerts', name: 'Alerts' });
+    const doc = {
+      ...theme,
+      components: [
+        createComponent('alert', {
+          id: 'hot',
+          x: 700,
+          y: 300,
+          width: 400,
+          height: 70,
+          visibleWhen: { signal: 'engine.coolant.temp', op: 'gt', value: 115 },
+          props: { text: 'HOT', priority: 8, icon: 'coolant', flash: true },
+        }),
+        createComponent('alert', {
+          id: 'fuel',
+          x: 700,
+          y: 300,
+          width: 400,
+          height: 70,
+          visibleWhen: { signal: 'fuel.level', op: 'lt', value: 10 },
+          props: { text: 'FUEL', priority: 3 },
+        }),
+      ],
+    };
+    const result = compileTheme(doc, {
+      fonts: { sans: { pixels: baked.pixels, metrics: baked.metrics } },
+    });
+    expect(result.report.errors).toEqual([]);
+    const c = result.compiled!;
+    expect(c.alerts).toEqual([
+      {
+        id: 'hot',
+        priority: 8,
+        flash: true,
+        when: { signal: 'engine.coolant.temp', op: 'gt', value: 115 },
+      },
+      {
+        id: 'fuel',
+        priority: 3,
+        flash: false,
+        when: { signal: 'fuel.level', op: 'lt', value: 10 },
+      },
+    ]);
+    // a box, an icon and a text for the first, a box and a text for the second
+    expect(c.pieces.filter((p) => p.alert === 'hot').map((p) => p.shader)).toEqual([
+      'flat',
+      'telltale',
+      'text',
+    ]);
+    expect(c.pieces.filter((p) => p.alert === 'fuel').length).toBe(2);
+    expect(c.pieces.every((p) => !p.visibleWhen)).toBe(true);
+
+    let now = 10_000;
+    const store = new SignalStore();
+    const client = new FakeClient();
+    const engine = new ClusterEngine({
+      client,
+      log: quiet,
+      theme: c,
+      fonts,
+      signals: store,
+      enabled: () => true,
+      live: () => true,
+      sweep: () => false,
+      now: () => now,
+      paletteId: () => 'night',
+    });
+    const refs = (id: string) =>
+      client.ops
+        .filter((o) => o.op === 'layer')
+        .filter((o) => c.pieces.find((p) => p.z === o.z)?.alert === id)
+        .map((o) => o.ref);
+    const shown = (id: string) => {
+      const last = new Map<unknown, unknown>();
+      for (const o of client.ops) if (o.op === 'set' && 'visible' in o) last.set(o.ref, o.visible);
+      return refs(id).every((r) => last.get(r) === 1);
+    };
+    const tick = (ms: number) => {
+      for (let t = 0; t < ms; t += 1000 / 60) {
+        now += 1000 / 60;
+        engine.tick();
+      }
+    };
+    store.set('engine.coolant.temp', 90, now);
+    store.set('fuel.level', 50, now);
+    tick(100);
+    expect(shown('hot') || shown('fuel')).toBe(false);
+    store.set('fuel.level', 5, now);
+    tick(100);
+    expect(shown('fuel')).toBe(true);
+    store.set('engine.coolant.temp', 120, now);
+    now = Math.ceil(now / 500) * 500 + 10; // the start of a "shown" beat
+    tick(60);
+    expect(shown('hot')).toBe(true);
+    expect(shown('fuel')).toBe(false);
+    tick(250);
+    expect(shown('hot')).toBe(false); // blinking
+  });
+});
+
+describe('the start-up sweep', () => {
+  it("stops its animations once it is over and sends the gauges' values again", () => {
+    let now = 100_000;
+    const client = new FakeClient();
+    const store = new SignalStore();
+    const engine = new ClusterEngine({
+      client,
+      log: quiet,
+      theme: compiled,
+      fonts,
+      signals: store,
+      enabled: () => true,
+      live: () => true,
+      sweep: () => true,
+      now: () => now,
+      paletteId: () => 'night',
+    });
+    store.set('engine.rpm', 3000, now);
+    engine.tick();
+    const sweeps = client.ops.filter((o) => o.op === 'animate' && o.loop === false);
+    expect(sweeps.length).toBeGreaterThan(0);
+    expect(client.count('stop')).toBe(0);
+    for (let t = 0; t < 1700; t += 1000 / 60) {
+      now += 1000 / 60;
+      store.set('engine.rpm', 3000, now);
+      engine.tick();
+    }
+    expect(client.count('stop')).toBe(sweeps.length);
+    const stopAt = client.ops.findIndex((o) => o.op === 'stop');
+    const names = new Set(sweeps.map((o) => `${o.ref}:${o.name}`));
+    const resent = client.ops
+      .slice(stopAt)
+      .filter((o) => o.op === 'uniform' && names.has(`${o.ref}:${o.name}`));
+    expect(new Set(resent.map((o) => `${o.ref}:${o.name}`)).size).toBe(names.size);
+    // and only once
+    const before = client.count('stop');
+    now += 1000;
+    engine.tick();
+    expect(client.count('stop')).toBe(before);
+  });
+});
+
+describe('the car state for the layout (vehicle.js holdFor)', () => {
+  const { holdFor } = require('./vehicle.js') as {
+    holdFor: (d: Record<string, unknown>) => string | null;
+  };
+  it('drops at 5 and below and at 12, waits at 8 and on an unknown state', () => {
+    expect([1, 2, 3, 5, 12].map((c) => holdFor({ condition: c }))).toEqual(Array(5).fill('drop'));
+    expect(holdFor({ condition: 8 })).toBe('wait');
+    expect(holdFor({ condition: 10, conditionKnown: false })).toBe('wait');
+    expect([7, 10].map((c) => holdFor({ condition: c }))).toEqual([null, null]);
+    expect(holdFor({})).toBe(null); // a car that sends no state
+    expect(holdFor({ condition: 2, demo: true })).toBe(null);
+  });
+});
+
 describe('MGU engine images', () => {
   it('uploads baked images as layers, follows conditions and drops them', () => {
     const png = encodePng(2, 2, new Uint8Array(16).fill(255));
@@ -337,6 +736,103 @@ describe('MGU engine images', () => {
   });
 });
 
+describe('MGU engine bottom strip', () => {
+  // Cluster projects tested on cars found that a layout drawn below y 646 makes some KOMBIs (M cars
+  // among them) leave black boxes over it until the head unit restarts (issue #7); ending above
+  // the car's own bottom strip leaves none. The car app cuts every layer there by default.
+  function build(stripY: number | null) {
+    const png = encodePng(2, 2, new Uint8Array(16).fill(255));
+    const theme = createEmptyTheme({ id: 'strip', name: 'Strip' });
+    const doc = {
+      ...theme,
+      assets: {
+        pic: {
+          type: 'image' as const,
+          data: `data:image/png;base64,${Buffer.from(png).toString('base64')}`,
+        },
+      },
+      components: [
+        createComponent('rect', { id: 'bg', x: 0, y: 0, width: 1920, height: 720 }),
+        createComponent('rect', { id: 'low', x: 100, y: 600, width: 200, height: 100 }),
+        createComponent('rect', { id: 'under', x: 100, y: 660, width: 200, height: 40 }),
+        createComponent('rect', {
+          id: 'turned',
+          x: 400,
+          y: 600,
+          width: 200,
+          height: 100,
+          rotation: 20,
+        }),
+        createComponent('image', {
+          id: 'pic',
+          x: 700,
+          y: 620,
+          width: 40,
+          height: 52,
+          props: { asset: 'pic', fit: 'stretch' },
+        }),
+      ],
+    };
+    const result = compileTheme(doc, { images: { pic: decodePng(png) } });
+    expect(result.report.errors).toEqual([]);
+    const baked = result.files.find((f) => f.path === 'images/pic.rgba')!.data as Uint8Array;
+    const client = new FakeClient();
+    const engine = new ClusterEngine({
+      client,
+      log: quiet,
+      theme: result.compiled,
+      fonts: {},
+      signals: new SignalStore(),
+      enabled: () => true,
+      live: () => true,
+      sweep: () => false,
+      now: () => 1000,
+      paletteId: () => 'night',
+      loadImage: () => Buffer.from(baked),
+      stripY: () => stripY,
+    });
+    engine.tick();
+    const piece = (key: string) => {
+      const piece = result.compiled!.pieces.find((p) => p.key === key)!;
+      return client.ops.find((o) => o.op === 'layer' && o.z === piece.z);
+    };
+    const keep = (ref: unknown) =>
+      client.ops.find((o) => o.op === 'uniform' && o.ref === ref && o.name === 'u_keep') as
+        { v: number[] } | undefined;
+    return { client, piece, keep };
+  }
+
+  it('cuts layers short at y 646 and keeps their drawing as it was', () => {
+    const { client, piece, keep } = build(646);
+    expect(piece('bg')).toMatchObject({ y: 0, h: 646 });
+    expect(keep(piece('bg')!.ref)!.v[0]).toBeCloseTo(646 / 720, 5);
+    expect(piece('low')).toMatchObject({ y: 600, h: 46 });
+    expect(keep(piece('low')!.ref)!.v[0]).toBeCloseTo(0.46, 5);
+    expect(piece('under')).toBeUndefined();
+    // A turned layer can't be cut along the screen's rows; it stays whole.
+    expect(piece('turned')).toMatchObject({ h: 100 });
+    const img = client.ops.find((o) => o.op === 'image')!;
+    expect(img).toMatchObject({ y: 620, h: 26, iw: 40, ih: 26 });
+    const px = client.ops.find((o) => o.op === 'pixels' && o.ref === img.ref)!;
+    expect(px.bytes).toBe(40 * 26 * 4);
+    // a black band under the cut, lower over the strip's drive mode and gear
+    const band = client.ops.find((o) => o.op === 'layer' && o.y === 646 && o.w === 1920)!;
+    expect(band).toMatchObject({ x: 0, h: 16 });
+    expect(
+      client.ops.find((o) => o.op === 'uniform' && o.ref === band.ref && o.name === 'u_notch')!.v,
+    ).toEqual([1196, 1424, 12]);
+  });
+
+  it('draws everything whole with the strip covered', () => {
+    const { client, piece, keep } = build(null);
+    expect(piece('bg')).toMatchObject({ h: 720 });
+    expect(keep(piece('bg')!.ref)).toBeUndefined();
+    expect(piece('under')).toMatchObject({ y: 660, h: 40 });
+    expect(client.ops.some((o) => o.op === 'layer' && o.y === 646 && o.w === 1920)).toBe(false);
+    expect(client.ops.find((o) => o.op === 'image')).toMatchObject({ h: 52, ih: 52 });
+  });
+});
+
 describe('MGU engine animations', () => {
   it('uploads one atlas and lets the renderer flip frames with no traffic per frame', () => {
     const sheet = new Uint8Array(8 * 4 * 4).fill(255);
@@ -378,8 +874,11 @@ describe('MGU engine animations', () => {
       frames: 2,
       durations: [50, 100],
     });
-    const atlas = result.files.find((f) => f.path === 'images/g.rgba')!.data as Uint8Array;
-    expect(atlas.length).toBe(entry.iw * entry.ih * 4);
+    // An etc2rgba atlas: a byte a pixel, whole 4×4 blocks.
+    expect(entry.format).toBe('etc2rgba');
+    const atlas = result.files.find((f) => f.path === 'images/g.etc2')!.data as Uint8Array;
+    expect(atlas.length).toBe(entry.iw * entry.ih);
+    expect(entry.iw % 4 || entry.ih % 4).toBe(0);
     expect(result.compiled!.shaders['sprite']).toContain('u_atlas');
 
     const client = new FakeClient();
@@ -397,7 +896,11 @@ describe('MGU engine animations', () => {
       loadImage: () => Buffer.from(atlas),
     });
     engine.tick();
-    expect(client.ops.some((o) => o.op === 'asset' && o.format === 'rgba8')).toBe(true);
+    const asset = client.ops.find((o) => o.op === 'asset' && o.format === 'etc2rgba')!;
+    expect(asset).toMatchObject({ w: entry.iw, h: entry.ih });
+    expect(client.ops.find((o) => o.op === 'pixels' && o.ref === asset.ref)!.bytes).toBe(
+      entry.iw * entry.ih,
+    );
     const anim = client.ops.find((o) => o.op === 'animate')!;
     expect(anim).toMatchObject({
       name: 'u_frame',
@@ -409,6 +912,27 @@ describe('MGU engine animations', () => {
     engine.tick();
     engine.tick();
     expect(client.ops.length).toBe(before);
+
+    // A renderer that refuses the ETC2 texture gets the same atlas again as RGBA8.
+    const layer = client.ops.find(
+      (o) => o.op === 'layer' && o.fs === result.compiled!.shaders['sprite'],
+    )!;
+    client.emit(
+      'layer',
+      layer.ref,
+      'error',
+      `asset ${asset.ref}: the renderer refused its ${entry.iw}x${entry.ih} etc2rgba texture`,
+    );
+    expect(client.ops.filter((o) => o.op === 'drop').map((o) => o.ref)).toEqual([
+      layer.ref,
+      asset.ref,
+    ]);
+    const again = client.ops.find((o) => o.op === 'asset' && o.format === 'rgba8')!;
+    expect(again).toMatchObject({ w: entry.iw, h: entry.ih });
+    expect(client.ops.find((o) => o.op === 'pixels' && o.ref === again.ref)!.bytes).toBe(
+      entry.iw * entry.ih * 4,
+    );
+    expect(client.ops.filter((o) => o.op === 'animate').length).toBe(2);
   });
 });
 
@@ -457,7 +981,7 @@ describe('animation speed tied to a signal', () => {
       slow: 1,
       fast: 3,
     });
-    const atlas = result.files.find((f) => f.path === 'images/g.rgba')!.data as Uint8Array;
+    const atlas = result.files.find((f) => f.path === 'images/g.etc2')!.data as Uint8Array;
     let now = 1000;
     const store = new SignalStore();
     const client = new FakeClient();
@@ -507,6 +1031,31 @@ describe('vehicle helpers', () => {
     expect(driveModeOf('COMFORT')).toBe('COMFORT');
     expect(driveModeOf('BASIS')).toBe('COMFORT');
     expect(driveModeOf('???')).toBe(null);
+  });
+
+  it("reads FES's drive mode by BMW name or wire number (Sport+ is SPORT_EXPERT, 2)", () => {
+    const of = (m: unknown) => driveModeOf({ actualValueModeDrivingExperience: m });
+    expect(of('SPORT_EXPERT')).toBe('SPORT_PLUS');
+    expect(of(2)).toBe('SPORT_PLUS');
+    expect(of('SPORT_DYNAMIC')).toBe('SPORT');
+    expect(of(1)).toBe('SPORT');
+    expect(of('ECO_PRO_EFFICIENT')).toBe('ECO_PRO');
+    expect(of(10)).toBe('ADAPTIVE');
+    expect(of('PHEV_SPORT_PLUS')).toBe('SPORT_PLUS');
+    expect(of('BOOST')).toBe('SPORT');
+    expect(of('PHEV_HYBRID_STANDARD')).toBe('COMFORT');
+    expect(of(20)).toBe('COMFORT');
+    for (const none of [0, 61, 62, 63]) expect(of(none)).toBe(null);
+  });
+
+  it('reads boost from the sport display in hundredths of a bar', () => {
+    // 1.2 bar showed as 12 when read in tenths (issue #7 of another cluster project, confirmed with
+    // photos against the engine unit; the kit's own apps read it the same way).
+    expect(boostOf(120)).toBeCloseTo(1.2, 5);
+    expect(boostOf(0)).toBe(0);
+    expect(boostOf(255)).toBe(null);
+    expect(boostOf(-1)).toBe(null);
+    expect(boostOf(undefined)).toBe(null);
     expect(GEAR_TEXT(3, 'D')).toBe('3');
     expect(GEAR_TEXT(-1, 'R')).toBe('R');
     expect(GEAR_TEXT(0, 'P')).toBe('P');
@@ -520,7 +1069,13 @@ describe('vehicle helpers', () => {
     expect(programModeOf({ displayProgramGearbox: 0 })).toBe('D');
     expect(programModeOf({ displayProgramGearbox: 'DYNAMIC_DRIVE' })).toBe('D');
     expect(programModeOf({ displayProgramGearbox: 99 })).toBe(null);
-    expect(gearboxModeOf({ statusActualStageDrive: 'D', statusActualGearDrive: 'G4', gearboxProgram: 'M_MINUS_PROGRAMM' })).toBe('M');
+    expect(
+      gearboxModeOf({
+        statusActualStageDrive: 'D',
+        statusActualGearDrive: 'G4',
+        gearboxProgram: 'M_MINUS_PROGRAMM',
+      }),
+    ).toBe('M');
     expect(gearboxModeOf({ statusActualStageDrive: 'D', statusActualGearDrive: 'G4' })).toBe(null);
     expect(transmissionModeOf('{"displayProgramGearbox":"S_MINUS_PROGRAMM"}')).toBe('S');
     expect(transmissionModeOf({ gear: 2 })).toBe(null);
@@ -539,9 +1094,45 @@ describe('vehicle helpers', () => {
     expect(selectionOf(2)).toEqual({ stage: 'R', gear: -1 });
     expect(selectionOf(3)).toEqual({ stage: 'P', gear: 0 });
     expect(selectionOf(4)).toEqual({ stage: undefined, gear: 0 });
-    expect(selectionOf('_5')).toEqual({ stage: 'D', gear: 1 });
+    expect(selectionOf('_1')).toEqual({ stage: 'D', gear: 1 });
+    expect(selectionOf('_5')).toEqual({ stage: 'D', gear: 5 });
+    expect(selectionOf(5)).toEqual({ stage: 'D', gear: 1 });
     expect(selectionOf(13)).toEqual({ stage: 'D', gear: 9 });
     expect(selectionOf(99)).toBe(undefined);
+  });
+
+  it('maps nonlinear tachometer arc fill and needle angle in sync on the CPU', () => {
+    const scale = [0.4, 0.9, 0.32, 0.92];
+    expect(mapScale(0, scale)).toBeCloseTo(0, 6);
+    expect(mapScale(0.2, scale)).toBeCloseTo(0.16, 6);
+    expect(mapScale(0.4, scale)).toBeCloseTo(0.32, 6);
+    expect(mapScale(0.8, scale)).toBeCloseTo(0.8, 6);
+    expect(mapScale(0.9, scale)).toBeCloseTo(0.92, 6);
+    expect(mapScale(1, scale)).toBeCloseTo(1, 6);
+
+    const g30Theme = JSON.parse(
+      readFileSync(new URL('../../themes/g30-f90/theme.json', import.meta.url), 'utf8'),
+    ) as unknown;
+    const compiledG30 = compileTheme(g30Theme, {
+      fonts: { sans: { pixels: baked.pixels, metrics: baked.metrics } },
+    }).compiled as CompiledTheme;
+    const t = setup({ theme: compiledG30 });
+    const bandRef = compiledG30.pieces.findIndex((p) => p.key === 'tacho:band') + 2;
+    const needleRef = compiledG30.pieces.findIndex((p) => p.key === 'tacho:needle') + 2;
+
+    const checkPoint = (rpm: number, expectedFrac: number) => {
+      t.feed({ 'engine.rpm': rpm });
+      t.advance(800);
+      const uVal = t.client.uniforms('u_value').filter((u) => u.ref === bandRef);
+      const uAng = t.client.uniforms('u_angle').filter((u) => u.ref === needleRef);
+      expect((uVal.at(-1)!.v as number[])[0]).toBeCloseTo(expectedFrac, 2);
+      expect((uAng.at(-1)!.v as number[])[0]).toBeCloseTo(135 + 270 * expectedFrac, 1);
+    };
+    checkPoint(1000, 0.16);
+    checkPoint(2000, 0.32);
+    checkPoint(4000, 0.8);
+    checkPoint(4500, 0.92);
+    checkPoint(5000, 1.0);
   });
 });
 

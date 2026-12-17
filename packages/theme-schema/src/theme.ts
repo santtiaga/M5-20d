@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  NamedTextStyleSchema,
   ColorLiteralSchema,
   FillSchema,
   IdSchema,
@@ -9,6 +10,7 @@ import {
 } from './primitives.js';
 import { AnimationClipSchema } from './animation.js';
 import { ComponentSchema } from './components.js';
+import { ThemeOptionsSchema } from './options.js';
 
 export const SCHEMA_VERSION = 1 as const;
 
@@ -164,9 +166,13 @@ export const ThemeSchema = z.object({
   palettes: z.record(IdSchema, PaletteSchema),
   palette: PaletteSelectionSchema,
   fonts: z.record(IdSchema, FontSchema).prefault({ default: { family: 'sans' } }),
+  /** Named text styles: a text that `use`s one follows it (TextStyle.use). */
+  textStyles: z.record(IdSchema, NamedTextStyleSchema).prefault({}),
   assets: z.record(IdSchema, AssetSchema).prefault({}),
   animations: z.record(IdSchema, AnimationClipSchema).prefault({}),
   components: z.array(ComponentSchema),
+  /** Choices the driver makes inside this theme and readout slots (options.ts). */
+  options: ThemeOptionsSchema,
   meta: ThemeMetaSchema.prefault({}),
 });
 

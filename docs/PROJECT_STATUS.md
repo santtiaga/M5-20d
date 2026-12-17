@@ -1,6 +1,6 @@
 # Project status
 
-_Last updated: 2026-11-12._ Version: **0.2.0-beta.3** (pre-release; the Store installs from the
+_Last updated: 2026-12-15._ Version: **0.2.4** (experimental; the Store installs from the
 `catalog` release or the `main` branch, see Compatibility).
 
 Status words: **developed** (code exists), **tested locally** (automated tests or PC preview),
@@ -8,18 +8,18 @@ Status words: **developed** (code exists), **tested locally** (automated tests o
 
 ## Where things stand
 
-| Area                                                                                                                                                             | Status                                                                                                                                                  |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository, licence, policies, templates, CI (lint, typecheck, tests, theme validation, secret scan, Windows installer job)                                      | published                                                                                                                                               |
-| `@idv7lol/vehicle-signals`: 61 signals, units, 5 vehicle profiles, SignalBus                                                                                     | tested locally (10 tests), published                                                                                                                    |
-| `@idv7lol/theme-schema`: schema v1, 15 component types, bindings, conditions, animations, palettes, display profile with reserved zones                          | tested locally (10 tests), published                                                                                                                    |
-| `@idv7lol/theme-engine`: Canvas2D renderer, bindings/smoothing/staleness, animation player, hit testing, zone overlaps, layer cost                               | tested locally (15 tests), published                                                                                                                    |
-| `@idv7lol/simulator`: vehicle model, scenarios, faults, recording/replay                                                                                         | tested locally (13 tests), published                                                                                                                    |
-| `@idv7lol/theme-compiler`: validation, GLSL piece compiler (10 shaders), SDF font baking, PNG codec, CLI                                                         | tested locally (17 tests), published                                                                                                                    |
-| Themes Performance (28 layers), Modern (39), Classic (29), example minimal (5)                                                                                   | validated, compiled into the app, published                                                                                                             |
-| idv7lol Studio (Tauri 2 + React): canvas, library, inspector, layers, palettes, simulator, validation, timeline, build & deploy, console, i18n es/en, dark/light | developed, tested locally in the browser and as the desktop build; installer **compiled** (`idv7lol Studio_0.1.0_x64-setup.exe`, unsigned)              |
-| idv7lol MGU app (Node 8): engine, signals, menu, diagnostics, kit (MIT) + cluster-render client (MPL-2.0), `mgu-repo.json`                                       | **tested in vehicle** (install, Performance and Supercar Track drawn, turning off restores the factory cluster); USB themes, images, animations not yet |
-| Documentation (EN) + Spanish user guide                                                                                                                          | published                                                                                                                                               |
+| Area                                                                                                                                                             | Status                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repository, licence, policies, templates, CI (lint, typecheck, tests, theme validation, secret scan, Windows installer job)                                      | published                                                                                                                                                                                                             |
+| `@idv7lol/vehicle-signals`: 61 signals, units, 5 vehicle profiles, SignalBus                                                                                     | tested locally (10 tests), published                                                                                                                                                                                  |
+| `@idv7lol/theme-schema`: schema v1, 15 component types, bindings, conditions, animations, palettes, display profile with reserved zones                          | tested locally (10 tests), published                                                                                                                                                                                  |
+| `@idv7lol/theme-engine`: Canvas2D renderer, bindings/smoothing/staleness, animation player, hit testing, zone overlaps, layer cost                               | tested locally (15 tests), published                                                                                                                                                                                  |
+| `@idv7lol/simulator`: vehicle model, scenarios, faults, recording/replay                                                                                         | tested locally (13 tests), published                                                                                                                                                                                  |
+| `@idv7lol/theme-compiler`: validation, GLSL piece compiler (10 shaders), SDF font baking, PNG codec, CLI                                                         | tested locally (17 tests), published                                                                                                                                                                                  |
+| Themes Performance (28 layers), Modern (39), Classic (29), example minimal (5)                                                                                   | validated, compiled into the app, published                                                                                                                                                                           |
+| idv7lol Studio (Tauri 2 + React): canvas, library, inspector, layers, palettes, simulator, validation, timeline, build & deploy, console, i18n es/en, dark/light | developed, tested locally in the browser and as the desktop build; installer **compiled** (`idv7lol Studio_0.1.0_x64-setup.exe`, unsigned)                                                                            |
+| idv7lol MGU app (Node 8): engine, signals, menu, diagnostics, kit (MIT) + cluster-render client (MPL-2.0), `mgu-repo.json`                                       | **tested in vehicle** (install and update to 0.2.11, Performance and Supercar Track drawn, turning off restores the factory cluster, live data and fuel from the engine unit); USB themes, images, animations not yet |
+| Documentation (EN) + Spanish user guide                                                                                                                          | published                                                                                                                                                                                                             |
 
 ## First vehicle test (November 2026)
 
@@ -34,6 +34,25 @@ Not checked in this run, so still unconfirmed: that factory telltales and pop-up
 that each value matches the factory gauges, the Modern and Classic themes, palettes, USB themes,
 image layers and animations. The I-step and the cluster-render version were not recorded.
 
+## Second vehicle test (15 November 2026, car app 0.2.11)
+
+Same car, installed from the Store's Branch channel at `main` (commit `cb0a59d`). Photos of the
+app's page and the Store confirm on the car:
+
+- the Store installs and updates the app to 0.2.11, and the app list shows it;
+- the app connects to cluster-render (`id7`, no refused operations);
+- live car data: speed, engine speed, oil and coolant temperature, the drive mode (COMFORT) and
+  the gearbox position;
+- the fuel level from the engine unit (30 %, 18 l) and the range (156 km), so the read-only
+  diagnostic link to the engine unit works after the install fix; the tank size was still the
+  65 l default;
+- providers `VehicleCondition`, `DisplayDataServer` and `VehicleStabilizationManagement` answer.
+
+Seen and still open: `BasicDataSet` reports an error and `DisplayDataServer2` gives nothing on
+this car. The page showed gear R beside "gearbox D": the car was in reverse, and the second is the
+shift programme (D/S/M), now labelled so. The layout was off in the
+photos, so alerts, your own pictures and needles on the cluster are still unconfirmed.
+
 ## Architecture (short)
 
 npm-workspaces monorepo. `packages/*` are TypeScript libraries shared by the Studio
@@ -41,8 +60,10 @@ npm-workspaces monorepo. `packages/*` are TypeScript libraries shared by the Stu
 data. `apps/idv7lol` is the CommonJS Node 8 app for the head unit; it loads
 `theme_<id>.js` modules (compiled themes: pieces with GLSL shaders, uniforms, palette colours and
 dynamics) and the `font_sans.wad` SDF atlas, and drives `cluster-render`'s `panel` target.
-`kit/` is the MIT app kit from cauliflowermossgrape/idrive7-apps, vendored so the MGU Store can
-build the app on the unit. Details: `docs/architecture/ARCHITECTURE.md`, `RENDERER.md`.
+`kit/` is the MIT app kit from cauliflowermossgrape/idrive7-apps (as of its commit fa3889a, car
+app 0.2.33: safe boot, Stop all, Settings history, the new look of tabs and buttons, the knob
+without a controller gate), vendored so the MGU Store can build the app
+on the unit. Details: `docs/architecture/ARCHITECTURE.md`, `RENDERER.md`.
 
 ## Images (added 2026-11-09)
 
@@ -76,6 +97,51 @@ tested locally (unit tests on fake sticks, and the three bundled themes plus a c
 and accepted). **Not tested in a vehicle.** The first car test must confirm that the app can read a
 stick, that the new button appears, and that an installed theme draws like a built-in one.
 
+## Map window (added 2026-11-23, car app 0.2.21)
+
+A theme's `map` component, hosted from layers by cluster-render 0.8.2 or newer: developed and
+tested locally. **Not tested in a vehicle by the project.** Reported working by a user on a G28
+with iDrive 7 07/2022 and a CarPlay map (issue 13, with photographs), in Map View and in a
+full-screen theme. `fit` `contain` (all of the map in the window, car app 0.2.23) is tested
+locally only.
+
+## Text layers (added 2026-11-25, car app 0.2.25)
+
+Plain lines of text as cluster-render 0.8.11's text layers, behind the setting _Texts drawn by
+the renderer_, off by default: developed and tested locally (the shipped client takes the font,
+the layers and their strings; the line's layout compared with the service's). **Not tested in a
+vehicle.** To check on a car: every text present, in place and sharp, colours following the
+palette, the gear and the clock changing, and the Status tab's renderer line ending in
+`text layers: N`.
+
+## Online store (added 2026-11-27, car app 0.2.30)
+
+The app's Store tab takes themes from idv7lol.com: a signed catalog, a download checked against
+it, then the USB checks; a QR code opens the site's page on a phone, and what is sent from there
+installs by itself. Off by default, parked only, and it needs `mgu-uplink` in the car. Protocol
+and sources in `docs/architecture/STORE.md`. **Developed, tested locally, published; not tested
+in a vehicle.** To confirm in a car: that `mgu-uplink` lets the app out after an install with
+`mguInternet`, that the lease file appears in the data folder and its DNS answers, that Node 8 on
+the unit accepts the site's certificate (with the clock off too), a download and an install, the
+bar's relabelled buttons, and that the store stops when the car moves.
+
+## Drive modes, theme options and recordings (added 2026-12-05, car app 0.2.35)
+
+A theme or BMW original per drive mode, theme pictures, Try 10 s, the reason nothing is drawn, the
+Check Control cut-out, Record drives, theme options with readout slots, and the predictive needle:
+**developed, tested locally, published; not tested in a vehicle.** To confirm in a car:
+
+- the Store installs 0.2.35 with the new field it reads (`KombiIF` `statusMenuCCMessage`);
+- each drive mode brings its theme, and BMW original gives the factory cluster back;
+- Try 10 s ends by itself, and at once when the car stops being parked;
+- the cut-out uncovers the whole Check Control pop-up and closes after it. Its place (740, 570,
+  580 x 150) comes from another project's photo, not from a measurement of ours;
+- a recorded drive reaches the USB stick and opens in the Studio.
+
+The eighteen community templates of the same date are validated and previewed, not tried on a car.
+bimmer-lab/apps reports 8 layers per connection and 32 in all for cluster-render, where
+`RENDERER.md` has 64 per app. Not checked yet.
+
 ## Pending (ordered)
 
 1. **More vehicle tests.** Install, drawing and turning off are confirmed on one car. Still to
@@ -83,18 +149,29 @@ stick, that the new button appears, and that an installed theme draws like a bui
    palettes, a USB theme, a theme with pictures or an animation, and the I-step and cluster-render
    version. Record them in `COMPATIBILITY.md`.
 2. Map more signals on the car: 12 V battery, cruise, lights, hybrid values (shared tmpfs from
-   eDrive Live as Cluster Layouts does). Fuel level, range and odometer are mapped (Unreleased,
-   from `KombiIF` and OBD-II); they still need a run on a car.
+   eDrive Live as Cluster Layouts does). Fuel level and range are mapped (`KombiIF` and OBD-II)
+   and were read on the X4 M with 0.2.11; the odometer still needs a check.
 3. Theme upload path: done for USB sticks (car app 0.2.0); a download path with a short code needs
    a web service and stays planned.
 4. Studio: PNG export of scenario sequences, project folders with assets. Done on 2026-11-09:
    multi-select resize, nested group editing, inline text editing, My pieces, and a car preview
    that runs the car's engine and shaders with WebGL.
 5. Car runtime: opacity animations (needs a `u_alpha` in shaders), conditional transform clips,
-   custom telltale icons, image layers upload path, `budget` event handling (lower rates).
+   image layers upload path, `budget` event handling (lower rates).
 6. Diagnostics: export report from Studio; QR/USB log export on the car (Cluster Layouts style).
-7. Release: v0.2.0-beta.3 is out with the Studio for Windows and macOS. The Store's Tags channel skips
-   pre-release tags, so the next car release needs a plain version tag to be installable from Tags.
+7. Release: v0.2.4 brings forty-one community themes by other authors (validated and drawn, not tried
+   on a car) and car app 0.2.36 (sleep guard, engine power, the renderer's quarantine on the page;
+   tested locally). Before it, v0.2.3 let the Studio change a theme's vehicle profile in Theme details. Before it,
+   v0.2.2 brought the Studio's debug overlay, theme options, predictive needle and recorded
+   drives, and the eighteen templates from other MGU projects. Before it, v0.2.1, the first without a beta suffix (Vitest 5, car app 0.2.34's text fix in
+   the Studio's car view, every theme up to Rosso, Viaggio and Navi); the Store's Tags channel can
+   offer it. Before it, v0.2.0-beta.7: the Studio's new view in steps beside the classic one, and the
+   desktop app updating itself from the releases (compiled; the update itself is untested until a
+   later release exists). Before it, v0.2.0-beta.6 came with the Studio for Windows and macOS (needle on a photo, your own
+   icons and needles, alerts, text styles, VDO Classic M as a template; car app 0.2.12, which
+   requires cluster-render 0.6.4, in the `catalog` release). The Store's
+   Tags channel skips pre-release tags, so the next car release needs a plain version tag to be
+   installable from Tags.
 
 ## Known bugs / caveats
 
@@ -116,7 +193,7 @@ stick, that the new button appears, and that an installed theme draws like a bui
 
 ## Compatibility
 
-iDrive 7 (MGU) only; cluster-render ≥ 0.5.2; Node 8 on the unit. Development car: iDrive 7,
+iDrive 7 (MGU) only; cluster-render ≥ 0.8.7 (car app 0.2.21); Node 8 on the unit. Development car: iDrive 7,
 I-step `20w44.1-1-3` (a software identifier, not a renderer version). See
 `docs/compatibility/COMPATIBILITY.md`.
 

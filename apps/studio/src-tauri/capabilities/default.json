@@ -1,13 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities of the idv7lol Studio main window: file dialogs, project files anywhere the user chooses, opening links.",
+  "description": "Capabilities of the idv7lol Studio main window: file dialogs, project files anywhere the user chooses, opening links, installing a newer release.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-set-title",
+    "core:window:allow-destroy",
     "dialog:default",
     "opener:default",
+    "updater:default",
+    "process:allow-restart",
     "fs:default",
     "fs:allow-read-text-file",
     "fs:allow-write-text-file",

@@ -3,13 +3,48 @@
 module.exports = {
   "themes": [
     {
-      "id": "idv7lol-classic",
-      "name": "IDV7LOL Classic",
-      "module": "theme_idv7lol_classic",
+      "id": "g30-f90-b47-mhev",
+      "name": "BMW G30 / G31 F90 M Cluster",
+      "module": "theme_g30_f90_b47_mhev",
       "palettes": [
-        "amber",
-        "sport"
-      ]
+        "night",
+        "sport",
+        "track"
+      ],
+      "thumb": "thumb_g30_f90_b47_mhev.wad"
+    },
+    {
+      "id": "idv7lol-giallo",
+      "name": "IDV7LOL Giallo",
+      "module": "theme_idv7lol_giallo",
+      "palettes": [
+        "giallo",
+        "nero"
+      ],
+      "thumb": "thumb_idv7lol_giallo.wad"
+    },
+    {
+      "id": "idv7lol-lily-pad",
+      "name": "Lily Pad",
+      "module": "theme_idv7lol_lily_pad",
+      "palettes": [
+        "pond",
+        "firefly",
+        "toxic",
+        "lotus"
+      ],
+      "thumb": "thumb_idv7lol_lily_pad.wad"
+    },
+    {
+      "id": "idv7lol-map-view",
+      "name": "IDV7LOL Map View",
+      "module": "theme_idv7lol_map_view",
+      "palettes": [
+        "night",
+        "sport",
+        "eco"
+      ],
+      "thumb": "thumb_idv7lol_map_view.wad"
     },
     {
       "id": "idv7lol-modern",
@@ -19,7 +54,19 @@ module.exports = {
         "night",
         "sport",
         "eco"
-      ]
+      ],
+      "thumb": "thumb_idv7lol_modern.wad"
+    },
+    {
+      "id": "idv7lol-neon-drive",
+      "name": "Neon Drive",
+      "module": "theme_idv7lol_neon_drive",
+      "palettes": [
+        "neon",
+        "blood",
+        "acid"
+      ],
+      "thumb": "thumb_idv7lol_neon_drive.wad"
     },
     {
       "id": "idv7lol-night-minimal",
@@ -29,27 +76,8 @@ module.exports = {
         "night",
         "amber",
         "sport"
-      ]
-    },
-    {
-      "id": "idv7lol-performance",
-      "name": "IDV7LOL Performance",
-      "module": "theme_idv7lol_performance",
-      "palettes": [
-        "night",
-        "sport",
-        "track"
-      ]
-    },
-    {
-      "id": "idv7lol-rally-dash",
-      "name": "Rally Dash",
-      "module": "theme_idv7lol_rally_dash",
-      "palettes": [
-        "rally",
-        "stage",
-        "ice"
-      ]
+      ],
+      "thumb": "thumb_idv7lol_night_minimal.wad"
     },
     {
       "id": "idv7lol-supercar-track",
@@ -58,17 +86,97 @@ module.exports = {
       "palettes": [
         "track",
         "corsa"
-      ]
+      ],
+      "thumb": "thumb_idv7lol_supercar_track.wad"
     },
     {
-      "id": "idv7lol-volt-runner",
-      "name": "Volt Runner",
-      "module": "theme_idv7lol_volt_runner",
+      "id": "vdo-classic-m",
+      "name": "VDO Classic M",
+      "module": "theme_vdo_classic_m",
       "palettes": [
-        "volt",
-        "dusk",
+        "amber",
         "sport"
-      ]
+      ],
+      "thumb": "thumb_vdo_classic_m.wad"
+    },
+    {
+      "id": "analog-sport",
+      "name": "Analog Sport",
+      "module": "theme_analog_sport",
+      "palettes": [
+        "comfort",
+        "sport",
+        "efficient"
+      ],
+      "thumb": "thumb_analog_sport.wad"
+    },
+    {
+      "id": "classic-m-cluster",
+      "name": "Classic Cluster",
+      "module": "theme_classic_m_cluster",
+      "palettes": [
+        "normal",
+        "sport"
+      ],
+      "thumb": "thumb_classic_m_cluster.wad"
+    },
+    {
+      "id": "ct-aero",
+      "name": "Aero",
+      "module": "theme_ct_aero",
+      "palettes": [
+        "aero"
+      ],
+      "thumb": "thumb_ct_aero.wad"
+    },
+    {
+      "id": "ct-apex",
+      "name": "Apex II",
+      "module": "theme_ct_apex",
+      "palettes": [
+        "apex"
+      ],
+      "thumb": "thumb_ct_apex.wad"
+    },
+    {
+      "id": "digital-dash",
+      "name": "Digital Dash",
+      "module": "theme_digital_dash",
+      "palettes": [
+        "comfort",
+        "sport",
+        "efficient"
+      ],
+      "thumb": "thumb_digital_dash.wad"
+    },
+    {
+      "id": "gt3",
+      "name": "GT3",
+      "module": "theme_gt3",
+      "palettes": [
+        "comfort",
+        "sport",
+        "efficient"
+      ],
+      "thumb": "thumb_gt3.wad"
+    },
+    {
+      "id": "kb-live",
+      "name": "Live Cockpit",
+      "module": "theme_kb_live",
+      "palettes": [
+        "live"
+      ],
+      "thumb": "thumb_kb_live.wad"
+    },
+    {
+      "id": "kb-neon",
+      "name": "Neon City",
+      "module": "theme_kb_neon",
+      "palettes": [
+        "neon"
+      ],
+      "thumb": "thumb_kb_neon.wad"
     }
   ],
   "fonts": [

@@ -23,6 +23,16 @@ The top bar has the **File** menu (New, Open, Save, Save as, Add images, Export 
 Add images, Simulate, Validate (shows the error count), Build, three buttons that show or hide the
 panels, and a **…** menu with language, light/dark and help.
 
+That is the **classic view**. The **new view** holds the same panels in another order: the steps
+Template, Design, Simulate, Validate and To the car run along the top, with **Continue** to the
+next one; in Design a bar of icons on the left chooses what the left panel shows (Pieces, Layers,
+Images, Palettes, Animate), the Inspector stays on the right and the simulator sits under the
+canvas. The desktop app asks which one you want the first time it runs, the web editor every time
+it opens, and **… > View** switches at any time.
+
+The desktop app looks for a newer version when it starts and asks before updating. **… > Install
+updates without asking** and **… > Look for updates at startup** change that.
+
 Drag the edge of a panel to resize it, and double-click the edge to reset it. In a small window the
 side panels open as drawers over the canvas.
 
@@ -86,6 +96,11 @@ warns when a theme uses too much.
 | Duplicate / copy / paste / delete | Ctrl+D / Ctrl+C / Ctrl+V / Delete                                                                                        |
 | Snap                              | toggle in the canvas toolbar; snaps to grid, other components' edges and centres, and the layout centre (magenta guides) |
 
+**Needle on a photo** (crosshair button in the canvas toolbar) puts a needle on a dial that is
+only a picture: click the dial's centre, then where the needle points at the lowest value, then
+where it points at the highest. Pick the signal, its range and the direction, and **Make the
+needle** adds a circular gauge that is only a needle, sized and turned to match the dial.
+
 **Reserved zones** (toggle ▦) are drawn as hatched areas:
 
 - orange, _factory_: the factory cluster draws over this area (top cowl with telltales, gear
@@ -94,10 +109,16 @@ warns when a theme uses too much.
 - red, _keep clear_: the slanted glass corners; nothing there is visible.
 - blue, _info_: the stock map window, informational only.
 
+**Debug overlay** (bug button in the canvas toolbar, since 0.2.2) draws every component's box, id
+and layer cost, the reserved zones, the theme's total layers, and the live values of the selected
+component. It is never part of the theme.
+
 ## Inspector (right)
 
 Appears for the selected component. With nothing selected it shows **Theme details**: name, id,
-author, version, licence and description of the theme. Give a theme your own id before you share
+author, the car it is made for (its vehicle profile, since 0.2.3), version, licence and description
+of the theme. The profile decides which signals the validator expects: pick Plug-in hybrid for a
+theme that shows the hybrid battery. The simulator's profile only changes the preview. Give a theme your own id before you share
 it or put it on the car, so it doesn't replace a template with the same id.
 
 - Component: name, position, size, rotation and anchor, opacity, visible, locked, and the
@@ -106,6 +127,8 @@ it or put it on the car, so it doesn't replace a template with the same id.
   softly the value follows the car) and what to show when the signal is unavailable (dashes,
   hide, keep last, zero). Catalog range and availability are shown; a warning appears if the
   theme's vehicle profile does not provide the signal.
+- Predictive needle (needle and bar gauges, since 0.2.2; off by default): between slow readings
+  the needle carries on at the last rate, then settles back. _Max lead (ms)_ limits how far ahead.
 - Properties: everything the component type offers (arc angles, ticks, labels, needle,
   redline, bars, zones, text styles, panels…). Colours are palette tokens (`$accent`, `$text`…)
   or custom values; tokens change with the palette.
@@ -129,6 +152,11 @@ the default palette and which palette each driving mode uses (ECO PRO, COMFORT, 
 SPORT+…); the car switches automatically when it reports the mode. Text tokens show their
 contrast ratio against the background.
 
+**Theme options** (bottom of the Palettes panel, since 0.2.2) are choices the driver gets in the
+car app's Settings. A _choice_ changes colours or component fields; a _slot_ changes which reading
+a component shows. Pick a value there to preview it. The fields are in
+[THEME_DEVELOPMENT.md](../developer/THEME_DEVELOPMENT.md).
+
 ## Simulator (bottom)
 
 - Scenario: idle, cold start, city, highway, track lap, redline, manual shifts, driving
@@ -139,6 +167,9 @@ contrast ratio against the background.
   value of your own; ⚡ drops it (unavailable), so you can check fallbacks. _Communication loss_
   freezes everything; _latency_ ages every sample.
 - Record / replay runs; export PNG from the top bar.
+- **Open recorded drive** (since 0.2.2) plays a drive the car app recorded (Settings > _Record
+  drives_, copied to `idv7lol/recordings/` on a USB stick), with pause, speed and a seek bar.
+  _Car update (ms)_ sends readings only that often, to see a theme with slow data.
 
 ## Validation
 

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "g30-f90-b47-mhev",
   "name": "BMW G30 / G31 F90 M Cluster",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "santtiaga",
   "description": "F90 M-inspired cluster for BMW G31 LCI 520d B47D20B 48V MHEV Stage 1 (245 hp / 528 Nm), with a non-linear 0–5000 rpm tachometer.",
   "license": "GPL-3.0-or-later",
@@ -237,9 +237,9 @@
       "name": "Diesel shift lights",
       "type": "indicator.shiftlights",
       "x": 660,
-      "y": 134,
+      "y": 132,
       "width": 600,
-      "height": 26,
+      "height": 22,
       "binding": {
         "signal": "engine.rpm",
         "min": 0,
@@ -272,12 +272,12 @@
     },
     {
       "id": "tacho",
-      "name": "F90 nonlinear GPU tachometer",
+      "name": "F90 nonlinear tachometer",
       "type": "gauge.arc",
-      "x": 710,
-      "y": 150,
-      "width": 500,
-      "height": 500,
+      "x": 720,
+      "y": 162,
+      "width": 480,
+      "height": 480,
       "binding": {
         "signal": "engine.rpm",
         "min": 0,
@@ -329,26 +329,49 @@
           ]
         },
         "ticks": {
-          "major": 0
+          "major": 5,
+          "minor": 1,
+          "majorLength": 12,
+          "minorLength": 6,
+          "majorWidth": 3,
+          "minorWidth": 1.5,
+          "color": "$text-muted",
+          "redlineColor": "$danger",
+          "inset": 4
         },
         "labels": {
-          "show": false
+          "show": true,
+          "every": 1,
+          "divisor": 1000,
+          "format": "0",
+          "inset": 16,
+          "style": {
+            "size": 22,
+            "weight": "medium",
+            "color": "$text-muted",
+            "align": "center",
+            "baseline": "middle"
+          }
         },
         "needle": {
           "show": true,
           "color": "$text",
           "width": 5,
           "length": 0.88,
-          "tail": 0.08,
+          "tail": 0.06,
           "shape": "tapered",
           "cap": {
-            "show": true,
-            "radius": 14,
+            "show": false,
+            "radius": 10,
             "color": "$surface"
           }
         },
         "redline": {
-          "show": false
+          "show": true,
+          "from": 4500,
+          "color": "$danger",
+          "width": 5,
+          "placement": "outer"
         },
         "valueText": {
           "show": false
@@ -361,164 +384,13 @@
       }
     },
     {
-      "id": "rpm-label-0",
-      "name": "RPM label 0",
-      "type": "text",
-      "x": 790,
-      "y": 520,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "0",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-label-1",
-      "name": "RPM label 1",
-      "type": "text",
-      "x": 744,
-      "y": 410,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "1",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-label-2",
-      "name": "RPM label 2",
-      "type": "text",
-      "x": 790,
-      "y": 265,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "2",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-label-3",
-      "name": "RPM label 3",
-      "type": "text",
-      "x": 1060,
-      "y": 225,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "3",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-label-4",
-      "name": "RPM label 4",
-      "type": "text",
-      "x": 1170,
-      "y": 360,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "4",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-label-5",
-      "name": "RPM label 5",
-      "type": "text",
-      "x": 1100,
-      "y": 245,
-      "width": 36,
-      "height": 28,
-      "props": {
-        "text": "5",
-        "style": {
-          "size": 22,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        }
-      }
-    },
-    {
-      "id": "rpm-value",
-      "name": "Engine speed",
-      "type": "value.digital",
-      "x": 835,
-      "y": 365,
-      "width": 250,
-      "height": 90,
-      "binding": {
-        "signal": "engine.rpm",
-        "min": 0,
-        "max": 5000,
-        "smoothing": 0.035
-      },
-      "props": {
-        "format": "0",
-        "unit": "rpm",
-        "showUnit": true,
-        "label": "",
-        "layout": "stacked",
-        "valueStyle": {
-          "size": 72,
-          "weight": "bold",
-          "color": "$text",
-          "align": "center",
-          "baseline": "middle"
-        },
-        "unitStyle": {
-          "size": 19,
-          "weight": "medium",
-          "color": "$text-muted",
-          "align": "center",
-          "baseline": "middle"
-        },
-        "tabular": true
-      }
-    },
-    {
       "id": "speed",
       "name": "Speed",
       "type": "value.digital",
       "x": 810,
-      "y": 300,
+      "y": 276,
       "width": 300,
-      "height": 170,
+      "height": 146,
       "binding": {
         "signal": "vehicle.speed"
       },
@@ -538,7 +410,7 @@
         "label": "",
         "layout": "stacked",
         "valueStyle": {
-          "size": 126,
+          "size": 112,
           "weight": "bold",
           "color": "$text",
           "align": "center",
@@ -546,7 +418,7 @@
           "letterSpacing": -2
         },
         "unitStyle": {
-          "size": 24,
+          "size": 22,
           "weight": "medium",
           "color": "$text-muted",
           "align": "center",
@@ -557,13 +429,50 @@
       }
     },
     {
+      "id": "rpm-value",
+      "name": "Engine speed",
+      "type": "value.digital",
+      "x": 840,
+      "y": 444,
+      "width": 240,
+      "height": 58,
+      "binding": {
+        "signal": "engine.rpm",
+        "min": 0,
+        "max": 5000,
+        "smoothing": 0.035
+      },
+      "props": {
+        "format": "0",
+        "unit": "rpm",
+        "showUnit": true,
+        "label": "",
+        "layout": "inline",
+        "valueStyle": {
+          "size": 40,
+          "weight": "bold",
+          "color": "$text",
+          "align": "center",
+          "baseline": "middle"
+        },
+        "unitStyle": {
+          "size": 16,
+          "weight": "medium",
+          "color": "$text-muted",
+          "align": "center",
+          "baseline": "middle"
+        },
+        "tabular": true
+      }
+    },
+    {
       "id": "gear",
       "name": "Gear",
       "type": "indicator.gear",
       "x": 900,
-      "y": 560,
+      "y": 528,
       "width": 120,
-      "height": 84,
+      "height": 96,
       "binding": {
         "signal": "transmission.gear"
       },
@@ -575,7 +484,7 @@
             "condition": {
               "signal": "engine.rpm",
               "op": "gte",
-              "value": 7000
+              "value": 4500
             }
           }
         }
@@ -605,10 +514,10 @@
       "id": "drive-mode",
       "name": "Driving mode",
       "type": "text",
-      "x": 440,
-      "y": 150,
-      "width": 200,
-      "height": 30,
+      "x": 416,
+      "y": 142,
+      "width": 168,
+      "height": 28,
       "binding": {
         "signal": "drive.mode",
         "fallback": "hide"
@@ -701,7 +610,7 @@
           ]
         },
         "ticks": {
-          "major": 6,
+          "major": 4,
           "minor": 1,
           "majorLength": 10,
           "minorLength": 5,
@@ -909,9 +818,9 @@
       "name": "Powertrain telemetry",
       "type": "status.panel",
       "x": 1410,
-      "y": 445,
+      "y": 458,
       "width": 400,
-      "height": 168,
+      "height": 128,
       "props": {
         "rows": [
           {
@@ -952,10 +861,10 @@
             "showUnit": true
           }
         ],
-        "rowHeight": 38,
-        "padding": 8,
+        "rowHeight": 30,
+        "padding": 4,
         "labelStyle": {
-          "size": 17,
+          "size": 16,
           "weight": "medium",
           "color": "$text-muted",
           "align": "left",
@@ -963,7 +872,7 @@
           "letterSpacing": 1
         },
         "valueStyle": {
-          "size": 23,
+          "size": 21,
           "weight": "medium",
           "color": "$text",
           "align": "right",
@@ -1047,7 +956,7 @@
       "name": "Clock",
       "type": "clock",
       "x": 1680,
-      "y": 300,
+      "y": 296,
       "width": 220,
       "height": 48,
       "props": {
@@ -1088,11 +997,7 @@
   ],
   "meta": {
     "createdWith": "idv7lol",
-    "tags": [
-      "sport",
-      "turbo",
-      "shift-lights"
-    ],
+    "tags": ["sport", "turbo", "shift-lights"],
     "preview": "preview.png"
   }
 }

@@ -51,6 +51,7 @@ export const PROFILES: readonly VehicleProfile[] = [
     // The current catalog Hybrid group describes traction-battery PHEV/BEV data.
     // Keep those signals excluded until separate 48 V MHEV signals are mapped and verified.
     excluded: [...HYBRID_SIGNALS],
+    overrides: { 'engine.rpm': { max: 5000 }, 'engine.rpm.redline': { max: 5000 } },
   },
   {
     id: 'phev',

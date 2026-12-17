@@ -11,6 +11,7 @@ import type {
   Theme,
   Zone,
 } from '@idv7lol/theme-schema';
+import { createComponent, resolveTextStyles } from '@idv7lol/theme-schema';
 import {
   RENDERER_LIMITS,
   anchorFraction,
@@ -18,11 +19,14 @@ import {
   normalize,
   mapGaugeScale,
   type FlatComponent,
+  type GaugeScale,
 } from '@idv7lol/theme-engine';
 import { convert, getSignal, unitSymbol, type UnitId } from '@idv7lol/vehicle-signals';
 import type {
   CompiledAnimation,
   CompiledBinding,
+  CompiledAlert,
+  CompiledGaugeScale,
   CompiledImage,
   CompiledPiece,
   Dynamic,
@@ -55,9 +59,21 @@ export const ICON_IDS: Record<string, number> = {
 export interface PieceBuild {
   pieces: CompiledPiece[];
   images: CompiledImage[];
+  alerts: CompiledAlert[];
+  /** Pictures pieces sample (CompiledPiece.texture): baked by compileTheme from the asset. */
+  textureRefs: TextureRef[];
   findings: Finding[];
   /** Assets referenced by image pieces, by component id. */
   assetRefs: Array<{ componentId: string; asset: string; key: string }>;
+}
+
+/** A piece's picture to bake: `asset` fitted to w×h, as a mask (R8) or as it is (RGBA8). */
+export interface TextureRef {
+  file: string;
+  asset: string;
+  w: number;
+  h: number;
+  mask: boolean;
 }
 
 interface Ctx {
@@ -65,6 +81,8 @@ interface Ctx {
   findings: Finding[];
   pieces: CompiledPiece[];
   images: CompiledImage[];
+  alerts: CompiledAlert[];
+  textureRefs: TextureRef[];
   assetRefs: PieceBuild['assetRefs'];
   z: number;
   /** What each component takes from the groups around it: their opacity and conditions. */
@@ -121,11 +139,15 @@ export function compileBinding(b: Binding): CompiledBinding {
   };
 }
 
-function normZones(zones: Zone[], cb: CompiledBinding): Zone[] {
+function normZones(zones: Zone[], cb: CompiledBinding, scale?: GaugeScale): Zone[] {
+  const pos = (v: number) =>
+    scale
+      ? mapGaugeScale(v, cb.rangeMin, cb.rangeMax, scale)
+      : normalize(v, cb.rangeMin, cb.rangeMax);
   return zones.map((z) => ({
     ...z,
-    from: normalize(z.from, cb.rangeMin, cb.rangeMax),
-    to: normalize(z.to, cb.rangeMin, cb.rangeMax),
+    from: pos(z.from),
+    to: pos(z.to),
   }));
 }
 
@@ -186,6 +208,23 @@ function animationsOf(ctx: Ctx, c: Component): CompiledAnimation[] {
     });
   }
   return out;
+}
+
+/** Give `piece` a picture to sample: the asset baked to w×h by compileTheme (TextureRef). */
+function addTexture(
+  ctx: Ctx,
+  piece: CompiledPiece,
+  asset: string,
+  w: number,
+  h: number,
+  mask: boolean,
+  sampler: string,
+): void {
+  const tw = Math.max(2, Math.min(1024, Math.round(w)));
+  const th = Math.max(2, Math.min(1024, Math.round(h)));
+  const file = `images/${piece.key.replace(/[^A-Za-z0-9_.-]/g, '_')}.${mask ? 'r8' : 'rgba'}`;
+  piece.texture = { file, format: mask ? 'r8' : 'rgba8', w: tw, h: th, sampler };
+  ctx.textureRefs.push({ file, asset, w: tw, h: th, mask });
 }
 
 function basePiece(
@@ -444,8 +483,12 @@ function wrapStatic(text: string, maxChars: number): string[] {
   return out;
 }
 
-/** The renderer's largest texture upload: one message, at most 2048 on a side. */
-const MAX_ATLAS_BYTES = 1920 * 720 * 4;
+/**
+ * An animation's atlas is an etc2rgba asset (cluster-render 0.5.9): one byte a pixel, sent once,
+ * cells in whole 4×4 blocks so no block mixes two frames. At most 2048 on a side, and no more
+ * pixels than the 2048×1024 atlas cluster-render's ETC2 car test drew on the instrument cluster.
+ */
+const MAX_ATLAS_PIXELS = 2048 * 1024;
 const MAX_ATLAS_SIDE = 2048;
 
 /** A grid that fits `frames` cells of about `w`×`h` in one atlas, shrinking the cells if needed. */
@@ -454,10 +497,10 @@ export function atlasLayout(
   w: number,
   h: number,
 ): { columns: number; rows: number; cellW: number; cellH: number } {
-  let s = Math.min(1, Math.sqrt(MAX_ATLAS_BYTES / 4 / (frames * w * h)));
+  let s = Math.min(1, Math.sqrt(MAX_ATLAS_PIXELS / (frames * w * h)));
   for (;;) {
-    const cellW = Math.max(2, Math.floor(w * s));
-    const cellH = Math.max(2, Math.floor(h * s));
+    const cellW = Math.max(4, Math.floor((w * s) / 4) * 4);
+    const cellH = Math.max(4, Math.floor((h * s) / 4) * 4);
     const columns = Math.max(
       1,
       Math.min(
@@ -467,7 +510,7 @@ export function atlasLayout(
       ),
     );
     const rows = Math.ceil(frames / columns);
-    if (rows * cellH <= MAX_ATLAS_SIDE && columns * cellW * rows * cellH * 4 <= MAX_ATLAS_BYTES)
+    if (rows * cellH <= MAX_ATLAS_SIDE && columns * cellW * rows * cellH <= MAX_ATLAS_PIXELS)
       return { columns, rows, cellW, cellH };
     s *= 0.95;
   }
@@ -514,6 +557,8 @@ function buildImage(ctx: Ctx, f: FlatComponent): void {
     const grid = atlasLayout(a.frames, boxW, boxH);
     entry.iw = grid.columns * grid.cellW;
     entry.ih = grid.rows * grid.cellH;
+    entry.format = 'etc2rgba';
+    entry.file = `images/${c.id}.etc2`;
     entry.sprite = {
       ...grid,
       frames: a.frames,
@@ -543,10 +588,11 @@ function buildImage(ctx: Ctx, f: FlatComponent): void {
 function zoneStatics(
   zones: Zone[],
   cb: CompiledBinding | undefined,
+  scale?: GaugeScale,
 ): { statics: number[]; colors: Color[] } {
   const statics: number[] = [];
   const colors: Color[] = [];
-  const nz = cb ? normZones(zones, cb) : [];
+  const nz = cb ? normZones(zones, cb, scale) : [];
   for (let i = 0; i < 4; i++) {
     const z = nz[i];
     statics.push(z ? z.from : 0, z ? z.to : 0, z ? 1 : 0, 0);
@@ -574,14 +620,15 @@ function buildArcGauge(ctx: Ctx, f: FlatComponent, c: ArcGaugeComponent): void {
     warn(ctx, 'gauge.zones', 'Only the first 4 colour zones are drawn on the car.', c.id);
 
   let outer = R;
-  const mapped = !!p.scale && !!cb;
   const redFrom =
     cb && p.redline.show
       ? p.scale
         ? mapGaugeScale(p.redline.from, cb.rangeMin, cb.rangeMax, p.scale)
         : normalize(p.redline.from, cb.rangeMin, cb.rangeMax)
       : 2;
-  const scaleUniform =
+  // Piecewise-linear scale evaluated on the CPU in engine.js so arc-band and needle stay
+  // small, car-proven shaders (a combined tachometer uber-shader caused KOMBI watchdog reboots).
+  const scaleTuple: CompiledGaugeScale | undefined =
     p.scale && cb
       ? [
           normalize(p.scale.value1, cb.rangeMin, cb.rangeMax),
@@ -589,123 +636,51 @@ function buildArcGauge(ctx: Ctx, f: FlatComponent, c: ArcGaugeComponent): void {
           p.scale.position1,
           p.scale.position2,
         ]
-      : [-1, 0, 0, 0];
+      : undefined;
   if (p.redline.show && p.redline.placement === 'outer') outer -= p.redline.width + 4;
   const trackWidth = p.track.show ? p.track.width : 0;
   const fillWidth = p.fill.show ? p.fill.width : 0;
   const bandWidth = Math.max(trackWidth, fillWidth);
   const bandR = outer - bandWidth / 2;
 
-  if (mapped && cb && p.scale) {
-    // The track is static: it is created once and never receives an RPM update.
-    if (trackWidth > 0 || p.redline.show) {
-      const track = basePiece(ctx, f, `${c.id}:track`, 'arc-band', square);
-      track.statics['u_arc'] = [
-        p.startAngle,
-        p.sweepAngle,
-        p.track.cap === 'round' ? 1 : 0,
-        0,
-      ];
-      track.statics['u_geo'] = [R, trackWidth, 0, bandR];
-      track.statics['u_value'] = [0];
-      track.statics['u_red'] = [
-        redFrom,
-        p.redline.width,
-        p.redline.placement === 'outer' ? 0 : 1,
-        p.redline.show ? 1 : 0,
-      ];
-      track.statics['u_seg'] = [0, 1, 0, 0];
-      track.statics['u_glow'] = [0, 0, 0, 0];
-      track.colors['u_track'] = p.track.show ? p.track.color : TRANSPARENT;
-      track.colors['u_fill'] = TRANSPARENT;
-      track.colors['u_fill2'] = TRANSPARENT;
-      track.colors['u_redc'] = p.redline.color;
-      track.colors['u_glowc'] = TRANSPARENT;
-      ctx.pieces.push(track);
-    }
-
-    // Fill and needle share one effect layer and one eased RPM uniform.
-    if (p.fill.show || p.needle.show) {
-      const t = basePiece(ctx, f, `${c.id}:tachometer`, 'tachometer', square);
-      t.statics['u_arc'] = [p.startAngle, p.sweepAngle, 0, 0];
-      t.statics['u_geo'] = [R, 0, fillWidth, bandR];
-      t.statics['u_rpm'] = [0];
-      t.statics['u_scale'] = scaleUniform;
-      t.statics['u_seg'] = [
-        p.fill.mode === 'segments' ? 1 : 0,
-        p.fill.segments,
-        p.fill.segmentGap,
-        p.fill.cap === 'round' ? 1 : 0,
-      ];
-      const zs = zoneStatics(p.fill.zones, cb);
-      t.statics['u_zone'] = zs.statics;
-      t.statics['u_glow'] = [p.glow.show ? 1 : 0, p.glow.blur, 0, 0];
-      t.statics['u_needle'] = [
-        p.needle.show ? p.needle.length * R : 0,
-        p.needle.tail * R,
-        p.needle.width,
-        { tapered: 0, bar: 1, arrow: 2 }[p.needle.shape],
-      ];
-      t.statics['u_cap'] = [
-        p.needle.cap.radius,
-        p.needle.show && p.needle.cap.show ? 1 : 0,
-        0,
-        0,
-      ];
-      t.statics['u_shadow'] = [
-        p.needle.shadow && p.needle.show ? 1 : 0,
-        p.needle.shadow?.blur ?? 0,
-        0,
-        0,
-      ];
-      const fu = fillUniforms(ctx, p.fill.show ? p.fill.color : undefined, c.id);
-      t.colors['u_fill'] = fu.colors['u_fill']!;
-      t.colors['u_fill2'] = fu.colors['u_fill2']!;
-      t.colors['u_glowc'] = p.glow.color;
-      t.colors['u_needlec'] = p.needle.color;
-      t.colors['u_capc'] = p.needle.cap.color;
-      (t as unknown as { colorArrays: Record<string, Color[]> }).colorArrays = {
-        u_zonec: zs.colors,
-      };
-      if (cb) t.dynamics.push({ kind: 'norm', uniform: 'u_rpm', binding: cb });
-      ctx.pieces.push(t);
-    }
-  } else {
-    const band = basePiece(ctx, f, `${c.id}:band`, 'arc-band', square);
-    band.statics['u_arc'] = [p.startAngle, p.sweepAngle, p.track.cap === 'round' ? 1 : 0, 0];
-    band.statics['u_geo'] = [R, trackWidth, fillWidth, bandR];
-    band.statics['u_value'] = [0];
-    band.statics['u_red'] = [
-      redFrom,
-      p.redline.width,
-      p.redline.placement === 'outer' ? 0 : 1,
-      p.redline.show ? 1 : 0,
-    ];
-    band.statics['u_seg'] = [
-      p.fill.mode === 'segments' ? 1 : 0,
-      p.fill.segments,
-      p.fill.segmentGap,
-      p.fill.cap === 'round' ? 1 : 0,
-    ];
-    band.statics['u_glow'] = [p.glow.show ? 1 : 0, p.glow.blur, 0, 0];
-    const zs = zoneStatics(p.fill.zones, cb);
-    band.statics['u_zone'] = zs.statics;
-    band.colors['u_track'] = p.track.show ? p.track.color : TRANSPARENT;
-    const fu = fillUniforms(ctx, p.fill.show ? p.fill.color : undefined, c.id);
-    band.colors['u_fill'] = fu.colors['u_fill']!;
-    band.colors['u_fill2'] = fu.colors['u_fill2']!;
-    band.colors['u_redc'] = p.redline.color;
-    band.colors['u_glowc'] = p.glow.color;
-    band.colors['u_zonec'] = zs.colors as unknown as Color; // array; see colorArrays below
-    (band as unknown as { colorArrays: Record<string, Color[]> }).colorArrays = {
-      u_zonec: zs.colors,
-    };
-    delete band.colors['u_zonec'];
-    if (cb) band.dynamics.push({ kind: 'norm', uniform: 'u_value', binding: cb });
-    if (p.fill.cap === 'round')
-      info(ctx, 'gauge.cap', 'Round arc caps are drawn square on the car.', c.id);
-    ctx.pieces.push(band);
-  }
+  const band = basePiece(ctx, f, `${c.id}:band`, 'arc-band', square);
+  band.statics['u_arc'] = [p.startAngle, p.sweepAngle, p.track.cap === 'round' ? 1 : 0, 0];
+  band.statics['u_geo'] = [R, trackWidth, fillWidth, bandR];
+  band.statics['u_value'] = [0];
+  band.statics['u_red'] = [
+    redFrom,
+    p.redline.width,
+    p.redline.placement === 'outer' ? 0 : 1,
+    p.redline.show ? 1 : 0,
+  ];
+  band.statics['u_seg'] = [
+    p.fill.mode === 'segments' ? 1 : 0,
+    p.fill.segments,
+    p.fill.segmentGap,
+    p.fill.cap === 'round' ? 1 : 0,
+  ];
+  band.statics['u_glow'] = [p.glow.show ? 1 : 0, p.glow.blur, 0, 0];
+  const zs = zoneStatics(p.fill.zones, cb, p.scale);
+  band.statics['u_zone'] = zs.statics;
+  band.colors['u_track'] = p.track.show ? p.track.color : TRANSPARENT;
+  const fu = fillUniforms(ctx, p.fill.show ? p.fill.color : undefined, c.id);
+  band.colors['u_fill'] = fu.colors['u_fill']!;
+  band.colors['u_fill2'] = fu.colors['u_fill2']!;
+  band.colors['u_redc'] = p.redline.color;
+  band.colors['u_glowc'] = p.glow.color;
+  (band as unknown as { colorArrays: Record<string, Color[]> }).colorArrays = {
+    u_zonec: zs.colors,
+  };
+  if (cb)
+    band.dynamics.push({
+      kind: 'norm',
+      uniform: 'u_value',
+      binding: cb,
+      ...(scaleTuple ? { scale: scaleTuple } : {}),
+    });
+  if (p.fill.cap === 'round')
+    info(ctx, 'gauge.cap', 'Round arc caps are drawn square on the car.', c.id);
+  ctx.pieces.push(band);
 
   const tickOuter = outer - bandWidth - p.ticks.inset - 4;
   if (
@@ -715,7 +690,7 @@ function buildArcGauge(ctx: Ctx, f: FlatComponent, c: ArcGaugeComponent): void {
     const t = basePiece(ctx, f, `${c.id}:ticks`, 'arc-ticks', square);
     t.usesFont = true;
     t.statics['u_arc'] = [p.startAngle, p.sweepAngle, 0, 0];
-    t.statics['u_scale'] = scaleUniform;
+    if (scaleTuple) t.statics['u_scale'] = scaleTuple;
     t.statics['u_ticks'] = [p.ticks.major, p.ticks.minor, p.ticks.majorLength, p.ticks.minorLength];
     t.statics['u_tickw'] = [
       p.ticks.majorWidth,
@@ -778,7 +753,31 @@ function buildArcGauge(ctx: Ctx, f: FlatComponent, c: ArcGaugeComponent): void {
     }
   }
 
-  if (!mapped && p.needle.show && cb) {
+  const pic = p.needle.image ? ctx.theme.assets[p.needle.image] : undefined;
+  if (p.needle.show && cb && p.needle.image && !pic)
+    warn(ctx, 'needle.image', 'The needle picture is missing; the drawn needle is used.', c.id);
+  if (p.needle.show && cb && pic && p.needle.image) {
+    // a needle of your own: its picture, pointing right, turned like the drawn one
+    const len = p.needle.length * R;
+    const tail = p.needle.tail * R;
+    const ratio = pic.width && pic.height ? pic.height / pic.width : 0.12;
+    const half = Math.max(1, ((len + tail) * ratio) / 2);
+    const n = basePiece(ctx, f, `${c.id}:needle`, 'needle-image', square);
+    n.statics['u_angle'] = [p.startAngle];
+    n.statics['u_nrect'] = [tail, len, half, 0];
+    n.statics['u_cap'] = [p.needle.cap.radius, p.needle.cap.show ? 1 : 0, 0, 0];
+    n.colors['u_capc'] = p.needle.cap.color;
+    addTexture(ctx, n, p.needle.image, len + tail, half * 2, false, 'u_tex');
+    n.dynamics.push({
+      kind: 'angle',
+      uniform: 'u_angle',
+      binding: cb,
+      from: p.startAngle,
+      sweep: p.sweepAngle,
+      ...(scaleTuple ? { scale: scaleTuple } : {}),
+    });
+    ctx.pieces.push(n);
+  } else if (p.needle.show && cb) {
     const n = basePiece(ctx, f, `${c.id}:needle`, 'needle', square);
     n.statics['u_angle'] = [p.startAngle];
     n.statics['u_needle'] = [
@@ -797,6 +796,7 @@ function buildArcGauge(ctx: Ctx, f: FlatComponent, c: ArcGaugeComponent): void {
       binding: cb,
       from: p.startAngle,
       sweep: p.sweepAngle,
+      ...(scaleTuple ? { scale: scaleTuple } : {}),
     });
     ctx.pieces.push(n);
   }
@@ -1126,13 +1126,35 @@ function buildTelltale(ctx: Ctx, f: FlatComponent): void {
   const abs = { x: f.absX, y: f.absY, w: c.width, h: c.height };
   const cb = c.binding ? compileBinding(c.binding) : undefined;
   if (p.icon === 'custom') {
-    warn(
-      ctx,
-      'telltale.custom',
-      'Custom telltale icons are not drawn on the car yet.',
-      c.id,
-      'Use one of the built-in icons.',
-    );
+    // your own icon: its picture as a mask, lit in the on and off colours (mask.ts, MASK_FS)
+    if (!p.asset || !ctx.theme.assets[p.asset]) {
+      warn(
+        ctx,
+        'telltale.custom',
+        'This custom telltale has no picture, so it is not drawn.',
+        c.id,
+        'Pick or import one under Icon picture.',
+      );
+      return;
+    }
+    const size = Math.min(abs.w, abs.h);
+    const piece = basePiece(ctx, f, c.id, 'mask', {
+      x: abs.x + (abs.w - size) / 2,
+      y: abs.y + (abs.h - size) / 2,
+      w: size,
+      h: size,
+    });
+    addTexture(ctx, piece, p.asset, size, size, true, 'u_mask');
+    piece.colors['u_color'] = p.offColor;
+    if (cb)
+      piece.dynamics.push({
+        kind: 'telltale',
+        binding: cb,
+        onColor: p.onColor,
+        offColor: p.offColor,
+        hideWhenOff: p.hideWhenOff,
+      });
+    ctx.pieces.push(piece);
     return;
   }
   const size = Math.min(abs.w, abs.h);
@@ -1155,6 +1177,83 @@ function buildTelltale(ctx: Ctx, f: FlatComponent): void {
       hideWhenOff: p.hideWhenOff,
     });
   ctx.pieces.push(piece);
+}
+
+/**
+ * An alert is drawn with the pieces the car already has (a box, an icon, a text) made from
+ * stand-in components, and the car app shows them while the alert wins (CompiledAlert).
+ */
+function buildAlert(ctx: Ctx, f: FlatComponent): void {
+  const c = f.component;
+  if (c.type !== 'alert') return;
+  const p = c.props;
+  const start = ctx.pieces.length;
+  const at = (component: Component): FlatComponent => ({ ...f, component });
+  // stand-ins get their ids after they are made: "~" keeps them apart from any real component
+  const named = <T extends Component>(component: T, id: string): T => ({
+    ...component,
+    id: `${c.id}~${id}`,
+  });
+  const part = (type: Component['type'], id: string, x: number, w: number, props: object) =>
+    named(
+      createComponent(type, {
+        x: c.x + x,
+        y: c.y,
+        width: w,
+        height: c.height,
+        opacity: c.opacity,
+        props: props as Record<string, unknown>,
+      }),
+      id,
+    );
+  // the stand-ins sit where the alert is: their absolute place is the alert's
+  const flat = (component: Component, dx: number): FlatComponent => ({
+    ...at(component),
+    absX: f.absX + dx,
+    absY: f.absY,
+  });
+  buildShape(
+    ctx,
+    flat(part('rect', 'box', 0, c.width, { fill: p.fill, stroke: p.stroke, radius: p.radius }), 0),
+  );
+  let left = 0;
+  if (p.icon !== 'none') {
+    const size = Math.round(Math.min(c.height * 0.62, c.width * 0.3));
+    const pad = Math.round((c.height - size) / 2);
+    const icon = named(
+      createComponent('telltale', {
+        x: c.x + pad,
+        y: c.y + pad,
+        width: size,
+        height: size,
+        opacity: c.opacity,
+        props: { icon: p.icon, asset: p.asset, onColor: p.iconColor, offColor: p.iconColor },
+      }),
+      'icon',
+    );
+    buildTelltale(ctx, { ...at(icon), absX: f.absX + pad, absY: f.absY + pad });
+    left = pad * 2 + size;
+  }
+  // An alert as tall as it is wide leaves its icon no room for the text: it keeps the box and the
+  // icon, and says so, instead of making a text of no width (which the schema refuses).
+  const room = c.width - left;
+  if (room >= 1)
+    buildText(ctx, flat(part('text', 'text', left, room, { text: p.text, style: p.style }), left));
+  else
+    warn(
+      ctx,
+      'alert.no-room',
+      'The alert is too narrow for its icon and its text: only the icon is drawn.',
+      c.id,
+      'Make the alert wider than it is tall, or set its icon to none.',
+    );
+  for (const piece of ctx.pieces.slice(start)) {
+    piece.alert = c.id;
+    piece.componentId = c.id;
+    delete piece.visibleWhen;
+  }
+  const when = effective(ctx, c).visibleWhen;
+  ctx.alerts.push({ id: c.id, priority: p.priority, flash: p.flash, ...(when ? { when } : {}) });
 }
 
 function buildStatusPanel(ctx: Ctx, f: FlatComponent): void {
@@ -1226,12 +1325,77 @@ function buildStatusPanel(ctx: Ctx, f: FlatComponent): void {
 
 /* -------------------------------------------------------------------------- */
 
+/** The map window: one layer, its frame and its fill while no map is there. */
+function buildMap(ctx: Ctx, f: FlatComponent): void {
+  const c = f.component;
+  if (c.type !== 'map') return;
+  const p = c.props;
+  const piece = basePiece(ctx, f, c.id, 'map', {
+    x: f.absX,
+    y: f.absY,
+    w: c.width,
+    h: c.height,
+  });
+  if (c.rotation !== 0) {
+    warn(ctx, 'map.rotation', 'A map window is drawn unrotated on the car.', c.id);
+    piece.rotation = 0;
+    delete piece.statics['_pivot'];
+  }
+  piece.colors['u_fill'] = p.fill;
+  piece.colors['u_stroke'] = p.stroke?.color ?? TRANSPARENT;
+  piece.statics['u_shape'] = [
+    Math.min(p.radius, piece.w / 2, piece.h / 2),
+    p.stroke?.width ?? 0,
+    0,
+    0,
+  ];
+  piece.statics['u_on'] = [0];
+  // all of the map in the window, not its middle filling it: the car app reads this
+  if (p.fit === 'contain') piece.statics['_fit'] = [1];
+  ctx.pieces.push(piece);
+}
+
+/**
+ * The car draws the map under the theme's lowest layer over the window, not at the window's
+ * place in the layer list. So plain rectangles under the window are cut open there, and anything
+ * else under it is reported: on the car it would be drawn over the map.
+ */
+function openMapWindow(ctx: Ctx): void {
+  const map = ctx.pieces.find((p) => p.shader === 'map');
+  if (!map) return;
+  const over = (o: { x: number; y: number; w: number; h: number }) =>
+    o.x < map.x + map.w && o.x + o.w > map.x && o.y < map.y + map.h && o.y + o.h > map.y;
+  const covering = new Set<string>();
+  for (const p of ctx.pieces) {
+    if (p === map || p.z > map.z || !over(p)) continue;
+    const shape = p.statics['u_shape'];
+    if (p.shader === 'flat' && shape && shape[0] === 0 && !p.rotation) {
+      p.shader = 'flat-hole';
+      p.statics['u_hole'] = [map.x - p.x, map.y - p.y, map.w, map.h];
+      p.statics['u_hole_r'] = [map.statics['u_shape']![0]!];
+    } else covering.add(p.componentId);
+  }
+  for (const i of ctx.images) if (i.z < map.z && over(i)) covering.add(i.componentId);
+  for (const id of covering)
+    warn(
+      ctx,
+      'map.covered',
+      `"${id}" is under the map window in the layers but the car draws it over the map.`,
+      id,
+      'Move it out of the window, or use a plain rectangle there: rectangles are cut open for the map.',
+    );
+}
+
 export function buildPieces(theme: Theme): PieceBuild {
+  // texts that use a named style follow it
+  theme = resolveTextStyles(theme);
   const ctx: Ctx = {
     theme,
     findings: [],
     pieces: [],
     images: [],
+    alerts: [],
+    textureRefs: [],
     assetRefs: [],
     z: 0,
     inherited: new Map(),
@@ -1299,15 +1463,24 @@ export function buildPieces(theme: Theme): PieceBuild {
       case 'status.panel':
         buildStatusPanel(ctx, f);
         break;
+      case 'alert':
+        buildAlert(ctx, f);
+        break;
+      case 'map':
+        buildMap(ctx, f);
+        break;
       case 'group':
         if (c.props.clip)
           info(ctx, 'group.clip', 'Group clipping is not applied on the car.', c.id);
         break;
     }
   }
+  openMapWindow(ctx);
   return {
     pieces: ctx.pieces,
     images: ctx.images,
+    alerts: ctx.alerts,
+    textureRefs: ctx.textureRefs,
     findings: ctx.findings,
     assetRefs: ctx.assetRefs,
   };

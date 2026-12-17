@@ -20,21 +20,92 @@
  * Nothing here writes to the vehicle. The client (cluster_render_client.js)
  * replays layers by itself after a reconnect.
  */
-const { layoutLine, formatNumber, formatDash, formatClock, enumText } = require('./text');
+const {
+  layoutLine,
+  formatNumber,
+  formatDash,
+  formatClock,
+  enumText,
+  fontTable,
+  textLine,
+  MAX_GLYPHS,
+} = require('./text');
 const { convert } = require('./units');
 const conditions = require('./conditions');
+const { decodeEtc2Rgba } = require('./etc2');
+const SHADERS = require('./shaders');
+const predict = require('./predict');
 
 const RATE_MS = 1000 / 60;
 const TEXT_DIVIDER = 2; // texts/colours every 2nd tick (30 Hz)
 const TAU_MS = 30;
 const EPS = 0.0015;
 const ANGLE_EPS = 0.05;
+// Wanted this long without a break before the layout goes up: services come up one by one at
+// start, and a layout put up at the first moment went up and down (another cluster project, on cars).
+const SETTLE_MS = 1200;
+// A flashing alert's blink: this long shown, this long hidden (the Studio's alertRenderer too).
+const ALERT_FLASH_MS = 250;
 const LIVE_GRACE_MS = 1500;
 const SWEEP_MS = 700;
 // cluster-render's layer limit for one client (docs/architecture/RENDERER.md).
 const LAYERS_PER_CLIENT = 64;
+// Where the cluster's own bottom strip starts (gear, drive mode, ranges, time, outside
+// temperature). Cluster projects tested on cars found that a layout ending here leaves the KOMBI
+// no reason to put black boxes over it; 660 already touched the strip's drive mode.
+const STRIP_Y = 646;
+// The black band under it, to y 662, and to 658 over the strip's drive mode and gear (x 1196-1424,
+// their tops at 660), as another cluster project settled from photos of a car (a G05).
+const BAND = { h: 16, notchFrom: 1196, notchTo: 1424, notchH: 12 };
 
 const ICON_P_CODE = 'P';
+// The target other apps draw a navigation map on (Waze, Android Auto and CarPlay maps through
+// waze-on-cluster), and the smallest window the renderer hosts it in (cluster-render PROTOCOL.md,
+// "Hosting from layers").
+const MAP_TARGET = 'map';
+const MAP_MIN = { w: 64, h: 32 };
+const MAP_SYNC_TICKS = 30;
+
+/** { w, h } of a target in the renderer's hello ('map:1088x480,panel:1920x720'), or null. */
+function targetSize(targets, name) {
+  const m = new RegExp('(?:^|,)' + name + ':(\\d+)x(\\d+)').exec(String(targets || ''));
+  return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
+}
+
+/**
+ * Where all of a tw x th map goes in a w x h window: as large as fits, in the middle, in the
+ * map's own proportions. { x, y, w, h } from the window's corner.
+ */
+function mapWhole(tw, th, w, h) {
+  let rw = w;
+  let rh = Math.round((w * th) / tw);
+  if (rh > h) {
+    rh = h;
+    rw = Math.round((h * tw) / th);
+  }
+  return { x: Math.floor((w - rw) / 2), y: Math.floor((h - rh) / 2), w: rw, h: rh };
+}
+
+/**
+ * The part of a tw x th map that a w x h window shows: its middle, as large as fits, in the
+ * window's proportions, so the map is never squashed.
+ */
+function mapPart(tw, th, w, h) {
+  let sw = tw;
+  let sh = Math.round((tw * h) / w);
+  if (sh > th) {
+    sh = th;
+    sw = Math.round((th * w) / h);
+  }
+  sw = Math.max(MAP_MIN.w, Math.min(tw, sw));
+  sh = Math.max(MAP_MIN.h, Math.min(th, sh));
+  return {
+    src_x: Math.floor((tw - sw) / 2),
+    src_y: Math.floor((th - sh) / 2),
+    src_w: sw,
+    src_h: sh,
+  };
+}
 const SECONDARY_START = '\u0001';
 const SECONDARY_END = '\u0002';
 
@@ -104,6 +175,25 @@ function mixColor(a, b, t) {
   return a.map((v, i) => v + (b[i] - v) * t);
 }
 
+/**
+ * Piecewise-linear gauge scale on a normalised 0..1 value: `scale` is [a, b, p1, p2]
+ * (normalised breakpoints and their angular fractions, compiled by pieces.ts).
+ */
+function mapScale(n, scale) {
+  if (!scale || scale.length < 4) return n;
+  const a = scale[0],
+    b = scale[1],
+    p1 = scale[2],
+    p2 = scale[3];
+  if (!(0 < a && a < b && b < 1 && 0 < p1 && p1 < p2 && p2 < 1)) return n;
+  const v = n < 0 ? 0 : n > 1 ? 1 : n;
+  if (v === a) return p1;
+  if (v === b) return p2;
+  if (v < a) return (v / a) * p1;
+  if (v < b) return p1 + ((v - a) / (b - a)) * (p2 - p1);
+  return p2 + ((v - b) / (1 - b)) * (1 - p2);
+}
+
 /* ---------- easing for animation clips (subset) ---------- */
 
 function ease(name, t) {
@@ -122,6 +212,25 @@ function ease(name, t) {
     default:
       return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
   }
+}
+
+/**
+ * Whether a piece of the text shader can be a text layer of the renderer instead (cluster-render
+ * PROTOCOL.md "Text"): such a layer draws one line in one colour and one size and takes no
+ * uniform, so a line with a unit or a label in a second colour or size, a glow or an animation
+ * of its own stays an effect layer.
+ */
+function plainLine(piece) {
+  if (piece.shader !== 'text' || piece.texture || piece.usesTime || piece.colors.u_glow)
+    return false;
+  if ((piece.animations || []).length || !piece.dynamics.length) return false;
+  return piece.dynamics.every((d) => {
+    if (d.kind === 'zone-color') return d.uniform === 'u_color';
+    if (d.kind === 'clock' || d.kind === 'gear' || d.kind === 'mode-text') return true;
+    return (
+      d.kind === 'text' && !d.secondary && String(d.template || '').indexOf(SECONDARY_START) < 0
+    );
+  });
 }
 
 /* ---------- the engine ---------- */
@@ -143,6 +252,31 @@ class ClusterEngine {
     this.signals = opts.signals;
     this.sweep = opts.sweep || (() => true);
     this.utcOffsetMinutes = opts.utcOffsetMinutes || (() => 0);
+    // The y the layout ends at so the cluster's own bottom strip shows (STRIP_Y), or null to draw
+    // over it. Read at each build.
+    this.stripY = opts.stripY || (() => null);
+    // whether a theme's map window may show the map (a setting)
+    this.mapOn = opts.map || (() => true);
+    // whether plain lines of text are the renderer's text layers where it has them (a setting)
+    this.textLayers = opts.textLayers || (() => false);
+    this.textMode = false; // this build made text layers
+    this.textFailed = false; // the renderer refused one: effect layers from then on
+    this.fontRef = 0;
+    this.mapHost = ''; // the host asked of the renderer, as JSON, or ''
+    this.mapLive = false; // the renderer says the map is drawn in the window
+    this.mapWhy = '';
+    // The car's state for the layout (vehicle.js hold()): 'drop' takes it down, 'wait' puts up no
+    // new one, null leaves it to Show and the signals. Mapping the panel while the car switches on
+    // or off can drop the display service (before cluster-render 0.5.12 two drops turned the target
+    // off for good).
+    this.hold = opts.hold || (() => null);
+    // How long the layout must be wanted without a break before it goes up (the car app: SETTLE_MS),
+    // so services coming up one by one at start don't put it up and down.
+    this.settleMs = opts.settleMs || 0;
+    this.wantSince = null;
+    this.lastHold = null;
+    this.alertNow = null; // the alert that shows (CompiledAlert), worked out in _update
+    this.alertShown = false;
     this.now = opts.now || (() => Date.now());
     this.shown = false;
     this.pieces = []; // runtime state per piece
@@ -162,18 +296,35 @@ class ClusterEngine {
     this.cr.on('refused', (op, ref, reason) => {
       this.refused++;
       this.log.warn('cluster-render refused ' + op + ' ' + ref + ': ' + reason);
+      this._textRefused(ref);
     });
     this.cr.on('target', (name, state, holder, reason) => {
-      if (name === this.target)
-        this.targetState =
-          state + (holder ? ' (' + holder + ')' : '') + (reason ? ': ' + reason : '');
+      if (name !== this.target) return;
+      const text = state + (holder ? ' (' + holder + ')' : '') + (reason ? ': ' + reason : '');
+      // Each change in the log, so what the cluster did (a speech dialog, a guard, a lock) shows.
+      if (text !== this.targetState) this.log.info('target ' + name + ': ' + text);
+      this.targetState = text;
     });
     this.cr.on('layer', (ref, state, reason) => {
       this.layerStates[ref] = state + (reason ? ' ' + reason : '');
-      if (state === 'error') this.log.warn('layer ' + ref + ' error: ' + reason);
+      if (state === 'error') {
+        this.log.warn('layer ' + ref + ' error: ' + reason);
+        this._etc2Refused(ref, reason);
+        this._textRefused(ref);
+      }
     });
     this.cr.on('status', (text) => {
       this.rendererStatus = text;
+    });
+    this.cr.on('hosting', (target, ev) => {
+      if (target !== MAP_TARGET || !ev) return;
+      const live = ev.state === 'live';
+      const why = live ? '' : String(ev.reason || '');
+      if (live !== this.mapLive || why !== this.mapWhy)
+        this.log.info('map window: ' + (live ? 'the map is drawn in it' : 'waiting, ' + why));
+      this.mapLive = live;
+      this.mapWhy = why;
+      this._mapLit();
     });
   }
 
@@ -249,6 +400,7 @@ class ClusterEngine {
       layers: this.pieces.length + this.images.length,
       refused: this.refused,
       connected: !!this.cr.ready,
+      quarantine: this.cr.quarantine || '',
       backend: this.cr.backend || '',
       targets: this.cr.targets || '',
       target: this.targetState || 'unknown',
@@ -256,7 +408,105 @@ class ClusterEngine {
       theme: this.theme.id,
       failed: this.failed === this.theme,
       messages: this.messages,
+      map: this.mapStatus(),
+      textLayers: this.pieces.filter((p) => p.text && p.ref).length,
     };
+  }
+
+  /* ----- the map window ----- */
+
+  /** The theme's map window as it is on the screen: { st, x, y, w, h }, or null. */
+  _mapWindow() {
+    const st = this.pieces.filter((p) => p.ref && p.piece.shader === 'map')[0];
+    if (!st) return null;
+    const p = st.piece;
+    const strip = this.stripY();
+    const h = typeof strip === 'number' ? Math.min(p.h, strip - p.y) : p.h;
+    const x = Math.max(0, p.x);
+    const y = Math.max(0, p.y);
+    const w = Math.min(1920, p.x + p.w) - x;
+    const hh = Math.min(720, p.y + h) - y;
+    if (w < MAP_MIN.w || hh < MAP_MIN.h) return null;
+    return { st, x, y, w, h: hh };
+  }
+
+  /**
+   * Ask the renderer for the map in the theme's window, or give it back, when what is wanted
+   * changed: the theme, the setting, or a renderer that came (its hello says whether it hosts
+   * from layers and how large the map is). Cheap when nothing changed.
+   */
+  _mapSync() {
+    const cr = this.cr;
+    if (typeof cr.host !== 'function' || typeof cr.unhost !== 'function') return;
+    const win = this.mapOn() ? this._mapWindow() : null;
+    const size = win && cr.ready && cr.hostLayers ? targetSize(cr.targets, MAP_TARGET) : null;
+    let msg = null;
+    if (win && size) {
+      const fit = win.st.piece.statics._fit;
+      const whole = fit && fit[0] === 1 ? mapWhole(size.w, size.h, win.w, win.h) : null;
+      if (whole && whole.w >= MAP_MIN.w && whole.h >= MAP_MIN.h) {
+        // all of the map, as large as fits in the window; the window's fill stays around it
+        msg = {
+          target: MAP_TARGET,
+          x: win.x + whole.x,
+          y: win.y + whole.y,
+          w: whole.w,
+          h: whole.h,
+          src_x: 0,
+          src_y: 0,
+          src_w: size.w,
+          src_h: size.h,
+        };
+      } else {
+        msg = Object.assign(
+          { target: MAP_TARGET, x: win.x, y: win.y, w: win.w, h: win.h },
+          mapPart(size.w, size.h, win.w, win.h),
+        );
+      }
+    }
+    const want = msg ? JSON.stringify(msg) : '';
+    if (want !== this.mapHost) {
+      if (msg) {
+        cr.host(this.target, msg);
+        // the window's fill gives way only where the map is drawn
+        const p = win.st.piece;
+        cr.uniform(win.st.ref, 'u_open', [msg.x - p.x, msg.y - p.y, msg.w, msg.h]);
+      } else cr.unhost(MAP_TARGET);
+      this.mapHost = want;
+      this.mapLive = false;
+      this.mapWhy = '';
+      this.messages++;
+      this.log.info(
+        msg
+          ? 'map window: asked for the map at ' + msg.x + ',' + msg.y + ' ' + msg.w + 'x' + msg.h
+          : 'map window: the map goes back to its own place',
+      );
+    }
+    if (!cr.ready) this.mapLive = false;
+    this._mapLit();
+  }
+
+  /** The window's fill gives way only while the renderer says the map is drawn there. */
+  _mapLit() {
+    const st = this.pieces.filter((p) => p.ref && p.piece.shader === 'map')[0];
+    if (!st) return;
+    const on = this.mapHost && this.mapLive ? 1 : 0;
+    if (st.mapLit === on) return;
+    st.mapLit = on;
+    this.cr.uniform(st.ref, 'u_on', [on]);
+  }
+
+  /** '' without a map window in the theme, else what it shows and why, for the Status page. */
+  mapStatus() {
+    if (!this.theme.pieces.some((p) => p.shader === 'map')) return '';
+    if (!this.mapOn()) return 'off (setting)';
+    if (!this.shown) return 'layout not shown';
+    if (!this.cr.ready) return 'renderer not connected';
+    if (!this.cr.hostLayers) return 'needs cluster-render 0.8.2 or newer';
+    if (!targetSize(this.cr.targets, MAP_TARGET)) return 'this cluster has no map target';
+    if (!this.mapHost) return 'window too small or cut off';
+    if (this.mapLive) return 'the map is drawn in the window';
+    return 'waiting' + (this.mapWhy ? ': ' + this.mapWhy : ' for the renderer');
   }
 
   /* ----- build / teardown ----- */
@@ -278,6 +528,7 @@ class ClusterEngine {
     } catch (e) {
       this.log.warn('layout failed, the factory cluster stays: ' + ((e && e.stack) || e));
       this._made.reverse().forEach((ref) => this.cr.drop(ref));
+      this.band = 0;
       this.pieces = [];
       this.images = [];
       this.assets = {};
@@ -323,7 +574,29 @@ class ClusterEngine {
       this.messages++;
     });
     const defaultFamily = theme.fonts[0];
+    // Plain lines as the renderer's text layers, drawn from the same atlas as a font: the string
+    // goes once a change and the service lays it out, where an effect layer looks every pixel up
+    // in 32 glyphs. Only when the setting asks and the service says it takes them.
+    this.textMode = this._textWanted();
+    this.fontRef = 0;
+    if (this.textMode && defaultFamily && this.assets[defaultFamily]) {
+      const m = this.fonts[defaultFamily].metrics;
+      const ref = m.spread > 0 ? this.cr.font(this.assets[defaultFamily], fontTable(m)) : 0;
+      if (ref) {
+        if (this._made) this._made.push(ref);
+        this.fontRef = ref;
+        this.messages++;
+      } else this.log.warn('font refused: texts stay effect layers');
+    }
+    // A layer reaching below the strip is cut short there: its height on the screen, 0 when it
+    // is all below, or null when it stays whole (above the strip, the strip covered, or turned).
+    const strip = this.stripY();
+    const cutAt = (y, h, rotation) =>
+      typeof strip !== 'number' || rotation || y + h <= strip ? null : Math.max(0, strip - y);
+    this.cut = 0;
     this.pieces = theme.pieces.map((piece) => {
+      const shownH = cutAt(piece.y, piece.h, piece.rotation);
+      if (shownH !== null) this.cut++;
       const opts = {
         target,
         klass: 'content',
@@ -331,7 +604,7 @@ class ClusterEngine {
         x: piece.x,
         y: piece.y,
         w: piece.w,
-        h: piece.h,
+        h: shownH === null ? piece.h : shownH,
         visible: 1,
         fs: theme.shaders[piece.shader],
       };
@@ -344,10 +617,27 @@ class ClusterEngine {
         }
       }
       if (piece.usesTime) opts.time = true;
-      const ref = this._make('effect', opts);
+      let ref = 0;
+      let text = false;
+      if (shownH !== 0 && this.fontRef && plainLine(piece)) {
+        // the line's height stays the piece's when the strip cuts the layer short
+        const line = Object.assign({}, opts, {
+          font: this.fontRef,
+          max: MAX_GLYPHS,
+          size: piece.h,
+          color: resolveColor(piece.colors.u_color, pal).map(r3),
+          text: '',
+        });
+        delete line.fs;
+        ref = this._make('text', line);
+        text = !!ref;
+      }
+      if (!text && shownH !== 0) ref = this._make('effect', opts);
       const st = {
         piece,
         ref,
+        text,
+        lastStyle: null,
         eased: {},
         lastText: null,
         lastColor: {},
@@ -357,11 +647,14 @@ class ClusterEngine {
         colorAnimBase: {},
       };
       if (!ref) {
-        this.log.warn('layer refused for ' + piece.key);
+        if (shownH !== 0) this.log.warn('layer refused for ' + piece.key);
         return st;
       }
       this.messages++;
+      if (text) return st; // a text layer takes no uniform: its colour went with it
       this.cr.uniform(ref, 'u_size', [piece.w, piece.h]);
+      if (shownH !== null)
+        this.cr.uniform(ref, 'u_keep', [Math.round((shownH / piece.h) * 1e6) / 1e6]);
       Object.keys(piece.statics).forEach((name) => {
         if (name[0] === '_') return;
         const v = piece.statics[name];
@@ -378,6 +671,7 @@ class ClusterEngine {
         if (piece.shader === 'telltale')
           this.cr.uniform(ref, 'u_code_p', [m.chars.indexOf(ICON_P_CODE)]);
       }
+      if (piece.texture) this._texture(st, piece.texture);
       this._startAnimations(st);
       return st;
     });
@@ -390,55 +684,25 @@ class ClusterEngine {
       } catch (e) {
         this.log.warn('image ' + img.key + ': ' + e);
       }
-      if (!pixels || pixels.length !== img.iw * img.ih * 4) {
+      // An animation's atlas comes as etc2rgba blocks (a byte a pixel), a picture as RGBA8.
+      const bytes = img.iw * img.ih * (img.format === 'etc2rgba' ? 1 : 4);
+      if (!pixels || pixels.length !== bytes) {
         this.log.warn('image ' + img.key + ': no usable pixels');
         return st;
       }
+      const shownH = cutAt(img.y, img.h, img.rotation);
+      if (shownH !== null) this.cut++;
+      if (shownH === 0) return st;
       if (img.sprite) {
-        // The renderer plays the frames by itself: nothing is sent per frame.
-        st.asset = this._make('asset', {
-          target,
-          format: 'rgba8',
-          w: img.iw,
-          h: img.ih,
-          sampling: 'bilinear',
-        });
-        const sprite = {
-          target,
-          klass: 'content',
-          z: img.z,
-          x: img.x,
-          y: img.y,
-          w: img.w,
-          h: img.h,
-          visible: 1,
-          fs: theme.shaders.sprite,
-        };
-        if (img.rotation) {
-          sprite.rotate = img.rotation;
-          sprite.px = img.pivotX;
-          sprite.py = img.pivotY;
-        }
-        st.ref = st.asset ? this._make('effect', sprite) : 0;
-        if (!st.ref) {
-          this.log.warn('animation refused: ' + img.key);
-          return st;
-        }
-        this.cr.pixels(st.asset, null, pixels);
-        this.cr.bind(st.ref, 'u_atlas', st.asset);
-        const sp = img.sprite;
-        this.cr.uniform(st.ref, 'u_size', [img.w, img.h]);
-        this.cr.uniform(st.ref, 'u_cells', [sp.columns, sp.rows]);
-        // Half a texel of a cell; six decimals, so it doesn't round to 0 on wide cells.
-        const r6 = (v) => Math.round(v * 1e6) / 1e6;
-        this.cr.uniform(st.ref, 'u_texel', [r6(0.5 / sp.cellW), r6(0.5 / sp.cellH)]);
-        this.cr.uniform(st.ref, 'u_opacity', [img.opacity]);
-        this.cr.uniform(st.ref, 'u_frame', [0]);
-        st.speed = img.speedFrom ? img.speedFrom.slow : 1;
-        st.played = 0; // time into the loop, in the compiled durations, when this run started
-        st.startedAt = this.now();
-        st.anim = this._playSprite(st, 1, 0);
+        st.shownH = shownH;
+        st.pixels = pixels;
+        this._makeSprite(st, img.format === 'etc2rgba' ? 'etc2rgba' : 'rgba8', pixels);
         return st;
+      }
+      if (shownH !== null) {
+        // Only the rows above the strip go, at the layer's own scale.
+        const rows = Math.max(1, Math.round((img.ih * shownH) / img.h));
+        pixels = pixels.subarray(0, img.iw * rows * 4);
       }
       const opts = {
         target,
@@ -447,9 +711,9 @@ class ClusterEngine {
         x: img.x,
         y: img.y,
         w: img.w,
-        h: img.h,
+        h: shownH === null ? img.h : shownH,
         iw: img.iw,
-        ih: img.ih,
+        ih: shownH === null ? img.ih : pixels.length / (img.iw * 4),
         opacity: img.opacity,
         sampling: 'bilinear',
         visible: 1,
@@ -468,21 +732,58 @@ class ClusterEngine {
       }
       return st;
     });
+    // Under a layout cut at the bottom strip, a black band hides the factory dials' lower edges
+    // (BAND), when the layout leaves a layer for it.
+    if (typeof strip === 'number' && this.pieces.length + this.images.length < LAYERS_PER_CLIENT) {
+      const ref = this._make('effect', {
+        target,
+        klass: 'content',
+        z: 0,
+        x: 0,
+        y: strip,
+        w: 1920,
+        h: BAND.h,
+        visible: 1,
+        fs: SHADERS.band,
+      });
+      if (ref) {
+        this.cr.uniform(ref, 'u_size', [1920, BAND.h]);
+        this.cr.uniform(ref, 'u_notch', [BAND.notchFrom, BAND.notchTo, BAND.notchH]);
+        this.band = ref;
+      }
+    }
     this.startedAt = this.now();
     this._update(true);
     if (this.sweep()) this._sweep();
+    this._mapSync();
     this.log.info(
       'layout up: ' +
         this.pieces.filter((p) => p.ref).length +
         ' layers, palette ' +
-        this.lastPalette,
+        this.lastPalette +
+        (this.cut ? ', ' + this.cut + ' cut at the bottom strip' : ''),
     );
   }
 
   _teardown() {
+    this.alertNow = null;
+    // the map back to its own place before the window's layers go
+    if (this.mapHost) {
+      this.cr.unhost(MAP_TARGET);
+      this.mapHost = '';
+      this.mapLive = false;
+      this.mapWhy = '';
+      this.log.info('map window: the map goes back to its own place');
+    }
     this.pieces.forEach((p) => {
       if (p.ref) this.cr.drop(p.ref);
+      if (p.texAsset) this.cr.drop(p.texAsset);
     });
+    if (this.band) this.cr.drop(this.band);
+    this.band = 0;
+    // the font before its atlas, which the renderer keeps while a font draws from it
+    if (this.fontRef) this.cr.drop(this.fontRef);
+    this.fontRef = 0;
     Object.keys(this.assets).forEach((fam) => this.cr.drop(this.assets[fam]));
     this.images.forEach((st) => {
       if (st.ref) this.cr.drop(st.ref);
@@ -497,6 +798,12 @@ class ClusterEngine {
   _sendColors(st, pal) {
     const piece = st.piece;
     if (!st.ref) return;
+    if (st.text) {
+      // its one colour, unless a zone or the gear's manual colour set another
+      if (st.lastColor.u_color === undefined)
+        this.cr.textStyle(st.ref, { color: resolveColor(piece.colors.u_color, pal).map(r3) });
+      return;
+    }
     Object.keys(piece.colors).forEach((name) => {
       if (
         st.lastColor[name] !== undefined &&
@@ -518,17 +825,20 @@ class ClusterEngine {
   _sweep() {
     this.pieces.forEach((st) => {
       if (!st.ref) return;
+      st.sweepAnims = [];
       st.piece.dynamics.forEach((d) => {
         if (d.kind === 'norm') {
-          this.cr.animate(st.ref, {
-            property: 'uniform',
-            name: d.uniform,
-            keys: '0:0 ' + SWEEP_MS + ':1 ' + SWEEP_MS * 2 + ':0',
-            loop: false,
-          });
+          st.sweepAnims.push(
+            this.cr.animate(st.ref, {
+              property: 'uniform',
+              name: d.uniform,
+              keys: '0:0 ' + SWEEP_MS + ':1 ' + SWEEP_MS * 2 + ':0',
+              loop: false,
+            }),
+          );
           st.sweeping = this.now() + SWEEP_MS * 2 + 150;
         } else if (d.kind === 'angle') {
-          this.cr.animate(st.ref, {
+          const anim = this.cr.animate(st.ref, {
             property: 'uniform',
             name: d.uniform,
             keys:
@@ -544,6 +854,7 @@ class ClusterEngine {
               r3(d.from),
             loop: false,
           });
+          st.sweepAnims.push(anim);
           st.sweeping = this.now() + SWEEP_MS * 2 + 150;
         }
       });
@@ -598,15 +909,149 @@ class ClusterEngine {
     const now = this.now();
     const live = this.live();
     if (live) this.lastLive = now;
-    const want = this.enabled() && (live || (this.lastLive && now - this.lastLive < LIVE_GRACE_MS));
+    let want = this.enabled() && (live || (this.lastLive && now - this.lastLive < LIVE_GRACE_MS));
+    const hold = this.hold();
+    if (hold !== this.lastHold) {
+      this.lastHold = hold;
+      if (hold)
+        this.log.info(
+          'car state: ' +
+            (hold === 'drop' ? 'switched off' : 'switching on or unknown') +
+            ', layout held',
+        );
+    }
+    if (hold === 'drop' || (hold === 'wait' && !this.shown)) want = false;
+    if (!want) this.wantSince = null;
+    else if (!this.shown) {
+      if (this.wantSince === null) this.wantSince = now;
+      if (now - this.wantSince < this.settleMs) want = false;
+    }
     if (want !== this.shown) this.setShown(want);
     if (!this.shown) return;
+    // Text layers came or went (the setting, a renderer that connected after the layout went up,
+    // another renderer after a reconnect, a refusal): the layout is made again the other way.
+    if (this.cr.ready && this._textWanted() !== this.textMode) {
+      this.log.info(
+        'texts: ' + (this.textMode ? 'effect layers again' : "the renderer's text layers"),
+      );
+      this._swap(this.theme, null);
+      if (!this.shown) return;
+    }
     const pid = this.paletteId();
     if (pid !== this.lastPalette) {
       this.lastPalette = pid;
       this.recolour();
     }
     this._update(false);
+    if (this.tickCount % MAP_SYNC_TICKS === 0) this._mapSync();
+  }
+
+  /**
+   * A picture the piece samples (a custom icon's mask, a needle of your own): an asset of its own,
+   * its pixels from the theme's files, bound as the piece's sampler. Without it the layer draws
+   * nothing, which a log line says.
+   */
+  _texture(st, tex) {
+    let pixels = null;
+    try {
+      pixels = this.loadImage(tex);
+    } catch (e) {
+      this.log.warn('picture ' + tex.file + ': ' + e);
+    }
+    if (!pixels || pixels.length !== tex.w * tex.h * (tex.format === 'r8' ? 1 : 4)) {
+      this.log.warn('picture ' + tex.file + ': no usable pixels');
+      return;
+    }
+    st.texAsset = this._make('asset', {
+      target: this.target,
+      format: tex.format,
+      w: tex.w,
+      h: tex.h,
+      sampling: 'bilinear',
+    });
+    if (!st.texAsset) {
+      this.log.warn('picture refused: ' + tex.file);
+      return;
+    }
+    if (this.cr.pixels(st.texAsset, null, pixels) === false)
+      this.log.warn('picture ' + tex.file + ': the renderer client did not take it');
+    this.cr.bind(st.ref, tex.sampler, st.texAsset);
+  }
+
+  /**
+   * An animation: its atlas as one asset and an effect layer that samples it; the renderer plays
+   * the frames by itself, nothing is sent per frame. `format` etc2rgba or rgba8.
+   */
+  _makeSprite(st, format, pixels) {
+    const img = st.img;
+    const shownH = st.shownH;
+    st.format = format;
+    st.asset = this._make('asset', {
+      target: this.target,
+      format,
+      w: img.iw,
+      h: img.ih,
+      sampling: 'bilinear',
+    });
+    const sprite = {
+      target: this.target,
+      klass: 'content',
+      z: img.z,
+      x: img.x,
+      y: img.y,
+      w: img.w,
+      h: shownH === null ? img.h : shownH,
+      visible: st.visible ? 1 : 0,
+      fs: this.theme.shaders.sprite,
+    };
+    if (img.rotation) {
+      sprite.rotate = img.rotation;
+      sprite.px = img.pivotX;
+      sprite.py = img.pivotY;
+    }
+    st.ref = st.asset ? this._make('effect', sprite) : 0;
+    if (!st.ref) {
+      this.log.warn('animation refused: ' + img.key);
+      return;
+    }
+    // false: the client could not take them (a size or format it doesn't know); the layer would
+    // wait for pixels that never come, with no error event, so say so.
+    if (this.cr.pixels(st.asset, null, pixels) === false)
+      this.log.warn(
+        'animation ' + img.key + ': the renderer client did not take its ' + format + ' atlas',
+      );
+    this.cr.bind(st.ref, 'u_atlas', st.asset);
+    const sp = img.sprite;
+    this.cr.uniform(st.ref, 'u_size', [img.w, img.h]);
+    if (shownH !== null)
+      this.cr.uniform(st.ref, 'u_keep', [Math.round((shownH / img.h) * 1e6) / 1e6]);
+    this.cr.uniform(st.ref, 'u_cells', [sp.columns, sp.rows]);
+    // Half a texel of a cell; six decimals, so it doesn't round to 0 on wide cells.
+    const r6 = (v) => Math.round(v * 1e6) / 1e6;
+    this.cr.uniform(st.ref, 'u_texel', [r6(0.5 / sp.cellW), r6(0.5 / sp.cellH)]);
+    this.cr.uniform(st.ref, 'u_opacity', [img.opacity]);
+    this.cr.uniform(st.ref, 'u_frame', [0]);
+    st.speed = img.speedFrom ? img.speedFrom.slow : 1;
+    st.played = 0; // time into the loop, in the compiled durations, when this run started
+    st.startedAt = this.now();
+    st.anim = this._playSprite(st, 1, 0);
+  }
+
+  /**
+   * The renderer refused an animation's ETC2 texture (its layer is in error, PROTOCOL.md): the
+   * animation is made again from the same atlas decoded to RGBA8, which every renderer takes.
+   */
+  _etc2Refused(ref, reason) {
+    if (!/etc2rgba texture/.test(reason || '')) return;
+    const st = this.images.find((s) => s.ref === ref && s.format === 'etc2rgba');
+    if (!st) return;
+    this.log.warn('animation ' + st.img.key + ': ETC2 refused, sent again as RGBA');
+    this.cr.drop(st.ref);
+    this.cr.drop(st.asset);
+    st.ref = 0;
+    st.asset = 0;
+    this._makeSprite(st, 'rgba8', decodeEtc2Rgba(st.pixels, st.img.iw, st.img.ih));
+    st.pixels = null;
   }
 
   /**
@@ -673,9 +1118,32 @@ class ClusterEngine {
         }
       });
     }
+    // Alerts: of those whose condition holds, the highest priority shows (the first in the layout
+    // on a tie), blinking if it flashes. Worked out with the texts; the blink every frame.
+    const alerts = this.theme.alerts || [];
+    if (alerts.length) {
+      if (textsNow) {
+        let best = null;
+        alerts.forEach((a) => {
+          const holds = !a.when || conditions.evaluate(a.when, this.signals, now);
+          if (holds && (!best || a.priority > best.priority)) best = a;
+        });
+        this.alertNow = best;
+      }
+      const a = this.alertNow;
+      this.alertShown = a ? (a.flash ? Math.floor(now / ALERT_FLASH_MS) % 2 === 0 : true) : false;
+    }
     this.pieces.forEach((st) => {
       if (!st.ref) return;
       const piece = st.piece;
+      if (piece.alert) {
+        const vis = !!this.alertNow && this.alertNow.id === piece.alert && this.alertShown;
+        if (vis !== st.visible || force) {
+          st.visible = vis;
+          this.cr.set(st.ref, { visible: vis ? 1 : 0 });
+        }
+        if (!vis) return;
+      }
       // visibility
       if (textsNow && piece.visibleWhen) {
         const vis = conditions.evaluate(piece.visibleWhen, this.signals, now);
@@ -686,20 +1154,40 @@ class ClusterEngine {
         if (!vis) return;
       }
       const sweeping = st.sweeping && now < st.sweeping;
+      // A finished animation holds its last key and plays again whenever the renderer publishes
+      // the scene again (PROTOCOL.md), which would put a steady gauge back to 0 with nothing sent
+      // to correct it. So the sweep's animations are stopped once it is over, the uniforms go back
+      // to what the app set, and its values are sent again.
+      let again = force;
+      if (!sweeping && st.sweepAnims && st.sweepAnims.length) {
+        st.sweepAnims.forEach((anim) => {
+          if (anim) this.cr.stop(st.ref, anim);
+        });
+        st.sweepAnims = null;
+        again = true;
+      }
       piece.dynamics.forEach((d) => {
         switch (d.kind) {
           case 'norm':
-            if (!sweeping) this._easeTo(st, d.uniform, this._norm(d.binding, now), force, EPS);
+            if (!sweeping) {
+              const n = this._predictNorm(st, d, now);
+              if (n !== undefined) this._easeTo(st, d.uniform, mapScale(n, d.scale), again, EPS);
+            }
             break;
           case 'angle':
-            if (!sweeping)
-              this._easeTo(
-                st,
-                d.uniform,
-                d.from + d.sweep * this._norm(d.binding, now),
-                force,
-                ANGLE_EPS,
-              );
+            if (!sweeping) {
+              // no value (stale with the "last" fallback): the needle stays where it is. Passed on
+              // as from + sweep * undefined it would be NaN, and the needle would never move again.
+              const n = this._predictNorm(st, d, now);
+              if (n !== undefined)
+                this._easeTo(
+                  st,
+                  d.uniform,
+                  d.from + d.sweep * mapScale(n, d.scale),
+                  again,
+                  ANGLE_EPS,
+                );
+            }
             break;
           case 'text':
             if (textsNow) this._text(st, d, pal, now, force);
@@ -761,6 +1249,41 @@ class ClusterEngine {
     return v;
   }
 
+  /**
+   * _norm with the predictive needle (binding.predict, see predict.js) for a needle or bar
+   * dynamic: between slow samples the value carries on at the last rate, then settles.
+   */
+  _predictNorm(st, d, now) {
+    const binding = d.binding;
+    const n = this._norm(binding, now);
+    const p = binding.predict;
+    if (!p || p.enabled === false) return n;
+    if (!st.predict) st.predict = {};
+    const s = this._sample(binding);
+    if (
+      n === undefined ||
+      !s ||
+      typeof s.value !== 'number' ||
+      this._value(binding, now) === null
+    ) {
+      delete st.predict[d.uniform];
+      return n;
+    }
+    let mem = st.predict[d.uniform];
+    if (!mem) mem = st.predict[d.uniform] = predict.memory();
+    const span = Math.abs(binding.rangeMax - binding.rangeMin);
+    const maxRate = p.maxRate && span ? p.maxRate / span : 0;
+    const v = predict.step(
+      mem,
+      n,
+      s.at,
+      now,
+      p.maxLeadMs === undefined ? 400 : p.maxLeadMs,
+      maxRate,
+    );
+    return Math.max(0, Math.min(1, v));
+  }
+
   _norm(binding, now) {
     let v = this._value(binding, now);
     if (v === null) {
@@ -772,7 +1295,7 @@ class ClusterEngine {
   }
 
   _easeTo(st, uniform, target, force, eps) {
-    if (target === undefined) return;
+    if (target === undefined || target !== target) return;
     let e = st.eased[uniform];
     if (!e) {
       e = st.eased[uniform] = { cur: target, sent: NaN, at: this.now() };
@@ -797,7 +1320,42 @@ class ClusterEngine {
     return fam && this.fonts[fam] ? this.fonts[fam].metrics : null;
   }
 
+  /** Text layers are asked for and the connected renderer takes them. */
+  _textWanted() {
+    return !this.textFailed && !!this.textLayers() && !!this.cr.ready && !!this.cr.texts;
+  }
+
+  /** The renderer refused a font or a text layer, or could not draw one: effect layers again. */
+  _textRefused(ref) {
+    if (this.textFailed || !this.textMode) return;
+    if (ref !== this.fontRef && !this.pieces.some((p) => p.text && p.ref === ref)) return;
+    this.textFailed = true;
+    this.log.warn('text layers refused by the renderer: texts go back to effect layers');
+  }
+
+  /** A text layer's string and how it sits in its rect, sent when they change. */
+  _sendTextLayer(st, parts, align, tracking, force) {
+    const m = this._metrics();
+    if (!m) return;
+    const h = st.piece.h;
+    const line = textLine(parts.map((p) => p.text).join(''), m, st.piece.w / h, tracking);
+    const al = align === 0 ? 'left' : align === 1 ? 'right' : 'center';
+    const spacing = Math.round(line.spacing * h * 100) / 100;
+    const style = al + ' ' + spacing;
+    if (force || style !== st.lastStyle) {
+      st.lastStyle = style;
+      this.cr.textStyle(st.ref, { align: al, spacing });
+      this.messages++;
+    }
+    if (force || line.text !== st.lastText) {
+      st.lastText = line.text;
+      this.cr.setText(st.ref, line.text);
+      this.messages++;
+    }
+  }
+
   _sendLine(st, parts, align, tracking, scale2, force) {
+    if (st.text) return this._sendTextLayer(st, parts, align, tracking, force);
     const m = this._metrics();
     if (!m) return;
     const line = layoutLine(parts, m, st.piece.w / st.piece.h, align, tracking, scale2 || 1, false);
@@ -814,7 +1372,8 @@ class ClusterEngine {
     const key = rgba.map(r3).join(',');
     if (!force && st.lastColor[name] === key) return;
     st.lastColor[name] = key;
-    this.cr.uniform(st.ref, name, vec(rgba));
+    if (st.text) this.cr.textStyle(st.ref, { color: rgba.map(r3) });
+    else this.cr.uniform(st.ref, name, vec(rgba));
     this.messages++;
   }
 
@@ -913,7 +1472,7 @@ class ClusterEngine {
   }
 
   _setVisible(st, vis) {
-    if (st.piece.visibleWhen) return; // owned by the condition
+    if (st.piece.visibleWhen || st.piece.alert) return; // owned by the condition or the alert
     if (st.shownByText === vis) return;
     st.shownByText = vis;
     this.cr.set(st.ref, { visible: vis ? 1 : 0 });
@@ -1076,8 +1635,14 @@ class ClusterEngine {
 
 module.exports = {
   ClusterEngine,
+  mapScale,
+  mapPart,
+  mapWhole,
+  targetSize,
   resolveColor,
   parseColor,
   LIVE_GRACE_MS,
+  SETTLE_MS,
+  STRIP_Y,
   STALE_MS: conditions.STALE_MS,
 };

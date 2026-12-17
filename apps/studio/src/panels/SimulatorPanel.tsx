@@ -1,7 +1,9 @@
+import type { UnitSystem } from '@idv7lol/theme-schema';
 import {
   ArrowLeft,
   ArrowRight,
   CircleDot,
+  FolderOpen,
   Pause,
   Pencil,
   Play,
@@ -10,13 +12,30 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { SCENARIOS } from '@idv7lol/simulator';
-import { PROFILES, SIGNALS, getSignal } from '@idv7lol/vehicle-signals';
+import { PROFILES, SIGNALS, getProfile, getSignal } from '@idv7lol/vehicle-signals';
 import { collectSignals } from '@idv7lol/theme-engine';
 import { useProjectStore } from '../store/project.js';
 import { simulator, useSimStore } from '../store/sim.js';
 import { useUiStore } from '../store/ui.js';
 import { profileName, scenarioText, useT } from '../i18n/index.js';
 import { Select } from '../inspector/fields.js';
+import { openRecordingFile } from '../host/files.js';
+import { formatReplayTime, importRecording } from '../lib/recordingImport.js';
+
+/** Open a recorded drive and play it in the simulator. */
+async function openDrive(t: ReturnType<typeof useT>): Promise<void> {
+  try {
+    const f = await openRecordingFile();
+    if (!f) return;
+    const rec = importRecording(f.text);
+    useSimStore.getState().playRecording({ ...rec, name: rec.name || f.name });
+    useUiStore.getState().logMessage('info', t('sim.replaying', { name: f.name }));
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    useUiStore.getState().logMessage('error', t('sim.openDriveFailed', { error }));
+    useUiStore.getState().showToast(t('sim.openDriveFailed', { error }));
+  }
+}
 
 const DRIVE_MODES = ['ECO_PRO', 'COMFORT', 'SPORT', 'SPORT_PLUS', 'ADAPTIVE', 'TRACK'];
 
@@ -88,7 +107,27 @@ export function SimulatorPanel(): JSX.Element {
           <button disabled={!sim.lastRecording} onClick={() => sim.replayLast()}>
             <RotateCcw size={14} /> {t('sim.replay')}
           </button>
+          <button onClick={() => void openDrive(t)}>
+            <FolderOpen size={14} /> {t('sim.openDrive')}
+          </button>
         </div>
+        {simulator.mode === 'replay' && simulator.activeReplay && (
+          <div className="sim-row" title={t('sim.replaying', { name: sim.replayName ?? '' })}>
+            <span>{t('sim.replaying', { name: sim.replayName ?? '' })}</span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, simulator.activeReplay.durationMs)}
+              step={100}
+              value={simulator.replayPosition}
+              onChange={(e) => sim.seekReplay(parseFloat(e.target.value))}
+            />
+            <span className="val">
+              {formatReplayTime(simulator.replayPosition)} /{' '}
+              {formatReplayTime(simulator.activeReplay.durationMs)}
+            </span>
+          </div>
+        )}
         <div className="sim-row">
           <span>{t('sim.speed')}</span>
           <input
@@ -115,6 +154,19 @@ export function SimulatorPanel(): JSX.Element {
             ))}
           </select>
         </div>
+        {simulator.publisher.profile.id !== theme.vehicleProfile && (
+          <div className="hint">
+            {t('sim.profileHint', {
+              name: profileName(
+                lang,
+                getProfile(theme.vehicleProfile) ?? {
+                  id: theme.vehicleProfile,
+                  name: theme.vehicleProfile,
+                },
+              ),
+            })}
+          </div>
+        )}
         <div className="sim-row">
           <span>{t('sim.palette')}</span>
           <select
@@ -128,6 +180,18 @@ export function SimulatorPanel(): JSX.Element {
                 {theme.palettes[p]?.name ?? p}
               </option>
             ))}
+          </select>
+        </div>
+        <div className="sim-row" title={t('sim.unitsHint')}>
+          <span>{t('sim.units')}</span>
+          <select
+            value={ui.previewUnits}
+            onChange={(e) => ui.setPreviewUnits(e.target.value as UnitSystem)}
+            style={{ gridColumn: '2 / 4' }}
+          >
+            <option value="metric">km/h · °C · bar</option>
+            <option value="mph-celsius">mph · °C · bar</option>
+            <option value="mph-fahrenheit">mph · °F · psi</option>
           </select>
         </div>
       </div>
@@ -317,6 +381,18 @@ export function SimulatorPanel(): JSX.Element {
               step={50}
               value={simulator.publisher.faults.latencyMs}
               onChange={(e) => sim.setLatency(parseInt(e.target.value) || 0)}
+              style={{ width: 70 }}
+            />
+          </label>
+          <label title={t('sim.sampleIntervalHint')}>
+            {t('sim.sampleInterval')}{' '}
+            <input
+              type="number"
+              min={0}
+              max={800}
+              step={50}
+              value={sim.sampleIntervalMs}
+              onChange={(e) => sim.setSampleInterval(Math.min(800, parseInt(e.target.value) || 0))}
               style={{ width: 70 }}
             />
           </label>

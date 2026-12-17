@@ -51,6 +51,8 @@ const WEIGHTS: Record<Component['type'], number> = {
   clock: 2,
   telltale: 1.5,
   'status.panel': 4,
+  alert: 3,
+  map: 1,
   group: 0,
 };
 

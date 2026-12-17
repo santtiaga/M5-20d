@@ -26,6 +26,51 @@ load('conditions.js');
 load('text.js');
 load('units.js');
 load('fuel.js');
+load('etc2.js');
+load('tz.js');
+load('page.js');
+load('drive_themes.js');
+load('check_control.js');
+load('drive_recorder.js');
+// Every bundled theme's picture for the Themes tab, read and cut into boxes as the car does.
+const thumbs = load('thumbs.js');
+index.themes.forEach((t) => {
+  const pic = t.thumb
+    ? thumbs.boxesOf(thumbs.decode(fs.readFileSync(path.join(APP, t.thumb))))
+    : null;
+  console.log(
+    (pic ? 'ok   ' : 'FAIL ') +
+      t.id +
+      ' picture' +
+      (pic ? ' (' + pic.boxes.length + ' boxes)' : ': none'),
+  );
+  if (!pic) process.exitCode = 1;
+});
+// The kit's runtime goes into the app too (kit/tools/build.py). It needs the head unit's oap-sdk
+// to run, so here it is only compiled, which is enough to catch syntax this Node lacks.
+const vm = require('vm');
+const KIT = path.join(__dirname, '..', '..', 'kit', 'runtime');
+fs.readdirSync(KIT)
+  .filter((f) => /\.js$/.test(f))
+  .forEach((f) => {
+    const src = fs.readFileSync(path.join(KIT, f), 'utf8');
+    new vm.Script(require('module').wrap(src), { filename: 'kit/runtime/' + f });
+  });
+
+// main.js and vehicle.js need the kit, which is next to them only in the built app: compiled too,
+// with every other file of the app, so syntax newer than ES2017 never reaches a car.
+fs.readdirSync(APP)
+  .filter((f) => /\.js$/.test(f))
+  .forEach((f) => {
+    const src = fs.readFileSync(path.join(APP, f), 'utf8');
+    new vm.Script(require('module').wrap(src), { filename: 'apps/idv7lol/' + f });
+  });
+// The page: every bundled theme's sketch on a canvas that takes any call.
+const page = load('page.js');
+const anyCanvas = new Proxy(
+  {},
+  { get: (_t, name) => (name === 'textWidth' ? () => 100 : () => anyCanvas) },
+);
 
 class CountingClient extends EventEmitter {
   constructor() {
@@ -74,7 +119,42 @@ function fontsFor(theme) {
 
 let failures = 0;
 
+const units = load('units.js');
+
+/** The theme as drawn, then in each of the driver's other units (units.js). */
 function check(name, theme) {
+  checkOne(name, theme);
+  if (!theme.units) return;
+  Object.keys(units.SYSTEMS).forEach((system) => {
+    const groups = units.SYSTEMS[system];
+    if (!groups.length) return;
+    const shown = units.applyUnits(theme, groups);
+    if (shown === theme) return;
+    checkOne(name + ' in ' + system, shown, { get: () => ({ value: 90, t: 1000000 }) });
+  });
+}
+
+const themeOptions = load('options.js');
+
+/** Each value of each option inside the theme (options.js), swapped in: as many layers again. */
+function checkOptions(name, theme) {
+  themeOptions.optionsOf(theme).forEach((o) => {
+    o.values.forEach((v) => {
+      if (v.id === o.default) return;
+      const choice = {};
+      choice[o.id] = v.id;
+      const shown = themeOptions.applyOptions(theme, choice, []);
+      if (shown.pieces.length !== theme.pieces.length) {
+        failures++;
+        console.log('FAIL ' + name + ' option ' + o.id + '=' + v.id + ': the layers changed');
+        return;
+      }
+      checkOne(name + ' option ' + o.id + '=' + v.id, shown);
+    });
+  });
+}
+
+function checkOne(name, theme, signals) {
   try {
     const client = new CountingClient();
     const engine = new ClusterEngine({
@@ -82,11 +162,12 @@ function check(name, theme) {
       log: { info() {}, warn() {} },
       theme,
       fonts: fontsFor(theme),
-      signals: { get: () => undefined },
+      signals: signals || { get: () => undefined },
       sweep: () => false,
       now: () => 1000000,
     });
     engine.tick();
+    if (signals) engine.tick();
     const st = engine.status();
     const want = theme.pieces.length + (theme.images || []).length;
     if (st.failed) throw new Error('the engine gave up building it');
@@ -102,7 +183,14 @@ function check(name, theme) {
 
 console.log('Node ' + process.version + ', car app ' + spec.version);
 
-index.themes.forEach((t) => check(t.id, load(t.module + '.js')));
+index.themes.forEach((t) => {
+  const theme = load(t.module + '.js');
+  check(t.id, theme);
+  checkOptions(t.id, theme);
+  if (!Array.isArray(theme.preview) || !theme.preview.length)
+    throw new Error(t.id + ' has no sketch for the app page');
+  page.drawPreview(anyCanvas, theme, theme.paletteSelection.default, 0, 0, 820);
+});
 
 const dir = process.argv[2];
 if (dir) {

@@ -221,6 +221,12 @@ export const NeedleSchema = z.object({
   /** Tail length as a fraction of the radius (behind the pivot). */
   tail: z.number().min(0).max(0.5).default(0.1),
   shape: z.enum(['tapered', 'bar', 'arrow']).default('tapered'),
+  /**
+   * A picture of your own as the needle (an asset id), pointing right with the pivot at its tail
+   * end: drawn from `tail` behind the pivot to `length`, its height from the picture's proportions.
+   * The colour, width and shape are then not used.
+   */
+  image: IdSchema.optional(),
   cap: z
     .object({
       show: z.boolean().default(true),
@@ -528,6 +534,32 @@ export const TelltalePropsSchema = z.object({
   hideWhenOff: z.boolean().default(false),
 });
 
+/**
+ * A warning that takes over a box of the layout while its condition (the component's
+ * `visibleWhen`) holds. When several hold, only the highest `priority` shows (the first in the
+ * layout on a tie), so alerts on the same spot never pile up.
+ */
+export const AlertPropsSchema = z.object({
+  text: z.string().max(80).default('Warning'),
+  /** 1 (lowest) to 9 (highest). */
+  priority: z.number().int().min(1).max(9).default(5),
+  /** A built-in icon, a `custom` one (`asset`), or none. */
+  icon: z.union([TelltaleIconSchema, z.literal('none')]).default('none'),
+  asset: IdSchema.optional(),
+  iconColor: ColorSchema.default('$danger'),
+  style: TextStyleSchema.prefault({
+    size: 26,
+    weight: 'bold',
+    align: 'center',
+    baseline: 'middle',
+  }),
+  fill: FillSchema.default('$surface'),
+  stroke: StrokeSchema.prefault({ color: '$danger', width: 3 }),
+  radius: z.number().min(0).default(16),
+  /** Blink twice a second while shown. */
+  flash: z.boolean().default(false),
+});
+
 export const StatusRowSchema = z.object({
   label: z.string().max(40),
   binding: BindingSchema,
@@ -565,6 +597,33 @@ export const StatusPanelPropsSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Map window                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** The smallest window the car's renderer hosts a map in (cluster-render PROTOCOL.md). */
+export const MAP_MIN_SIZE = { width: 64, height: 32 } as const;
+
+/**
+ * A window in which the car shows the navigation map another app draws on the cluster (Waze,
+ * Android Auto or CarPlay maps through waze-on-cluster). The theme only says where: the middle
+ * of the map is shown, cut to the window's proportions. One per theme, not rotated.
+ */
+export const MapPropsSchema = z.object({
+  /** What the window shows while no map is there: in the Studio, and in the car with the map off. */
+  fill: ColorSchema.default('#11161c'),
+  radius: z.number().min(0).default(0),
+  stroke: StrokeSchema.optional(),
+  /**
+   * What of the map the window shows. `cover`: its middle, as large as fills the window, in the
+   * window's proportions. `contain`: all of it, as large as fits, the fill around it.
+   */
+  fit: z.enum(['cover', 'contain']).default('cover'),
+});
+
+/** The size of the map other apps draw on an iDrive 7 cluster (the hello's `map:1088x480`). */
+export const MAP_PICTURE_SIZE = { width: 1088, height: 480 } as const;
+
+/* -------------------------------------------------------------------------- */
 /* Union                                                                      */
 /* -------------------------------------------------------------------------- */
 
@@ -591,6 +650,8 @@ export const ShiftLightsComponentSchema = C(
 export const ClockComponentSchema = C('clock', ClockPropsSchema.prefault({}));
 export const TelltaleComponentSchema = C('telltale', TelltalePropsSchema.prefault({}));
 export const StatusPanelComponentSchema = C('status.panel', StatusPanelPropsSchema);
+export const AlertComponentSchema = C('alert', AlertPropsSchema.prefault({}));
+export const MapComponentSchema = C('map', MapPropsSchema.prefault({}));
 
 export type RectComponent = z.infer<typeof RectComponentSchema>;
 export type EllipseComponent = z.infer<typeof EllipseComponentSchema>;
@@ -606,6 +667,8 @@ export type ShiftLightsComponent = z.infer<typeof ShiftLightsComponentSchema>;
 export type ClockComponent = z.infer<typeof ClockComponentSchema>;
 export type TelltaleComponent = z.infer<typeof TelltaleComponentSchema>;
 export type StatusPanelComponent = z.infer<typeof StatusPanelComponentSchema>;
+export type AlertComponent = z.infer<typeof AlertComponentSchema>;
+export type MapComponent = z.infer<typeof MapComponentSchema>;
 
 export interface GroupComponent extends BaseComponent {
   type: 'group';
@@ -631,6 +694,8 @@ export type Component =
   | ClockComponent
   | TelltaleComponent
   | StatusPanelComponent
+  | AlertComponent
+  | MapComponent
   | GroupComponent;
 
 export type ComponentType = Component['type'];
@@ -649,7 +714,9 @@ type NonGroupInput =
   | z.input<typeof ShiftLightsComponentSchema>
   | z.input<typeof ClockComponentSchema>
   | z.input<typeof TelltaleComponentSchema>
-  | z.input<typeof StatusPanelComponentSchema>;
+  | z.input<typeof StatusPanelComponentSchema>
+  | z.input<typeof AlertComponentSchema>
+  | z.input<typeof MapComponentSchema>;
 
 export interface GroupComponentInput extends z.input<typeof BaseComponentSchema> {
   type: 'group';
@@ -683,6 +750,8 @@ export const ComponentSchema: z.ZodType<Component, ComponentInput> = z.lazy(() =
     ClockComponentSchema,
     TelltaleComponentSchema,
     StatusPanelComponentSchema,
+    AlertComponentSchema,
+    MapComponentSchema,
     GroupComponentSchema as unknown as typeof RectComponentSchema,
   ]),
 ) as unknown as z.ZodType<Component, ComponentInput>;
@@ -702,6 +771,8 @@ export const COMPONENT_TYPES: readonly ComponentType[] = [
   'clock',
   'telltale',
   'status.panel',
+  'alert',
+  'map',
   'group',
 ];
 
@@ -721,4 +792,6 @@ export const COMPONENT_PROPS_SCHEMAS = {
   clock: ClockPropsSchema,
   telltale: TelltalePropsSchema,
   'status.panel': StatusPanelPropsSchema,
+  alert: AlertPropsSchema,
+  map: MapPropsSchema,
 } as const;

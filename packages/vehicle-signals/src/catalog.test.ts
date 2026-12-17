@@ -69,6 +69,7 @@ describe('vehicle profiles', () => {
     expect(profileHasSignal(p, 'engine.boost')).toBe(true);
     expect(profileHasSignal(p, 'transmission.oil.temp')).toBe(true);
     expect(profileHasSignal(p, 'hybrid.battery.soc')).toBe(false);
+    expect(profileSignals(p).find((s) => s.id === 'engine.rpm')?.max).toBe(5000);
   });
 
   it('removes combustion signals from the electric profile and applies overrides', () => {

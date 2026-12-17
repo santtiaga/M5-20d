@@ -16,11 +16,15 @@ precision mediump float;
 #endif
 varying vec2 v_uv;
 uniform vec2 u_size;
+// The share of the layer's height on the screen: the car app cuts a layer short at the cluster's
+// bottom strip and keeps its drawing as it was. Unset (0) is all of it.
+uniform float u_keep;
+vec2 uvDrawn() { return vec2(v_uv.x, v_uv.y * (u_keep > 0.0 ? u_keep : 1.0)); }
 `;
 
 /** Shared helpers: pixel coordinates, 1-px anti-aliased coverage, straight-alpha compositing. */
 const COMMON = `
-vec2 px() { return v_uv * u_size; }
+vec2 px() { return uvDrawn() * u_size; }
 float cov(float d) { return clamp(0.5 - d, 0.0, 1.0); }
 vec4 over(vec4 dst, vec4 src) { float a = src.a + dst.a * (1.0 - src.a); return vec4((src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / max(a, 1e-5), a); }
 float sdRoundBox(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
@@ -35,6 +39,8 @@ const FONT = `
 uniform sampler2D u_font;
 uniform vec3 u_font_cells; // cols, cellW/cellH, rows
 float sdfAt(float code, vec2 g) {
+  // only the glyph's own cell: a wider look would take in its neighbours' ink
+  if (abs(g.x) > 0.5 * u_font_cells.y || g.y < 0.0 || g.y > 1.0) return 0.0;
   float row = floor(code / u_font_cells.x);
   float col = code - row * u_font_cells.x;
   vec2 uv = vec2((col + 0.5 + g.x / u_font_cells.y) / u_font_cells.x, (row + g.y) / u_font_cells.z);
@@ -80,6 +86,48 @@ void main() {
     float ds = abs(d) - u_shape.z * 0.5;
     col = over(col, vec4(u_stroke.rgb, u_stroke.a * cov(ds)));
   }
+  gl_FragColor = col;
+}
+`;
+
+/**
+ * A rectangle with a window cut out of it: the car draws a hosted map under the theme's lowest
+ * layer over the map window (cluster-render PROTOCOL.md, "Hosting from layers"), so a backdrop
+ * under the window must be open there for the map to show.
+ */
+export const FLAT_HOLE_FS = `${FLAT_FS.replace('void main() {', 'void shape() {')}
+uniform vec4 u_hole;    // x, y, w, h of the window, in this layer's pixels
+uniform float u_hole_r; // its corner radius
+void main() {
+  shape();
+  vec2 hc = u_hole.zw * 0.5;
+  float dh = sdRoundBox(px() - u_hole.xy - hc, hc, u_hole_r);
+  gl_FragColor.a *= clamp(0.5 + dh, 0.0, 1.0);
+}
+`;
+
+/**
+ * The map window's own layer: its frame, and its fill while no map shows there. The car app sets
+ * u_on to 1 once the renderer says the map is drawn in the window; the fill then gives way, in
+ * all of the window or, when the map is drawn in a part of it (u_open), in that part only.
+ */
+export const MAP_FS = `${PRELUDE}${COMMON}
+uniform vec4 u_fill;
+uniform vec4 u_stroke;
+uniform vec4 u_shape;   // radius, strokeWidth, 0, 0
+uniform float u_on;     // 1: the map shows through
+uniform vec4 u_open;    // x, y, w, h of the part the map is drawn in; w 0: all of the window
+void main() {
+  vec2 c = u_size * 0.5;
+  vec2 p = px();
+  float d = sdRoundBox(p - c, c, u_shape.x);
+  float open = u_on;
+  if (u_open.z > 0.0) {
+    vec2 q = p - u_open.xy;
+    open *= step(0.0, q.x) * step(0.0, q.y) * step(q.x, u_open.z) * step(q.y, u_open.w);
+  }
+  vec4 col = vec4(u_fill.rgb, u_fill.a * cov(d) * (1.0 - open));
+  if (u_shape.y > 0.0) col = over(col, vec4(u_stroke.rgb, u_stroke.a * cov(abs(d + u_shape.y * 0.5) - u_shape.y * 0.5)));
   gl_FragColor = col;
 }
 `;
@@ -232,14 +280,14 @@ uniform float u_digit_adv; // advance of a digit in glyph heights
 float digitCode(float d) { return d; } // codes 0-9 are the digits in the idv7lol atlas
 float mapScale(float v) {
   v = clamp(v, 0.0, 1.0);
-  if (u_scale.x < 0.0) return v;
+  if (u_scale.z <= 0.0) return v;
   if (v <= u_scale.x) return v * u_scale.z / max(u_scale.x, 0.00001);
   if (v <= u_scale.y) return u_scale.z + (v - u_scale.x) * (u_scale.w - u_scale.z) / max(u_scale.y - u_scale.x, 0.00001);
   return u_scale.w + (v - u_scale.y) * (1.0 - u_scale.w) / max(1.0 - u_scale.y, 0.00001);
 }
 float unmapScale(float v) {
   v = clamp(v, 0.0, 1.0);
-  if (u_scale.x < 0.0) return v;
+  if (u_scale.z <= 0.0) return v;
   if (v <= u_scale.z) return v * u_scale.x / max(u_scale.z, 0.00001);
   if (v <= u_scale.w) return u_scale.x + (v - u_scale.z) * (u_scale.y - u_scale.x) / max(u_scale.w - u_scale.z, 0.00001);
   return u_scale.y + (v - u_scale.w) * (1.0 - u_scale.y) / max(1.0 - u_scale.w, 0.00001);
@@ -263,13 +311,14 @@ void main() {
     bool isMajor = mod(i, minor + 1.0) < 0.5;
     float len = isMajor ? u_ticks.z : u_ticks.w;
     float wdt = isMajor ? u_tickw.x : u_tickw.y;
-    float ta = radians(a0 + sw * mapScale(i / total));
+    float pos = mapScale(i / total);
+    float ta = radians(a0 + sw * pos);
     vec2 dir = vec2(cos(ta), sin(ta));
     vec2 a = dir * u_tickw.z;
     vec2 b = dir * (u_tickw.z - len);
     float d = sdSegment(p, a, b) - wdt * 0.5;
     vec4 tc = isMajor ? u_tickc : u_minorc;
-    if ((i / total) >= u_tickw.w) tc = u_redc;
+    if (pos >= u_tickw.w - 0.0005) tc = u_redc;
     if (len > 0.0 && wdt > 0.0) col = over(col, vec4(tc.rgb, tc.a * cov(d)));
   }
   // numerals at major ticks
@@ -335,126 +384,6 @@ void main() {
     col = over(col, vec4(0.0, 0.0, 0.0, 0.5 * exp(-sd * sd * 2.0)));
   }
   col = over(col, vec4(u_color.rgb, u_color.a * cov(d)));
-  if (u_cap.y > 0.5) col = over(col, vec4(u_capc.rgb, u_capc.a * cov(length(p) - u_cap.x)));
-  gl_FragColor = col;
-}
-`;
-
-export const TACHOMETER_FS = `${PRELUDE}${COMMON}
-uniform vec4 u_arc;       // startDeg, sweepDeg, 0, 0
-uniform vec4 u_geo;       // outerR, unused, fillWidth, bandCentreR
-uniform float u_rpm;      // normalised binding value, 0..1
-uniform vec4 u_scale;     // value1, value2, position1, position2 (normalised)
-uniform vec4 u_fill;
-uniform vec4 u_fill2;
-uniform vec4 u_seg;       // mode(0 solid,1 segments), count, gapDeg, roundCaps
-uniform vec4 u_zone[4];
-uniform vec4 u_zonec[4];
-uniform vec4 u_glow;
-uniform vec4 u_glowc;
-uniform vec4 u_needle;    // lengthPx, tailPx, widthPx, shape(0 tapered,1 bar,2 arrow)
-uniform vec4 u_needlec;
-uniform vec4 u_cap;       // radiusPx, show, 0, 0
-uniform vec4 u_capc;
-uniform vec4 u_shadow;    // enabled, blurPx, 0, 0
-float mapScale(float v) {
-  v = clamp(v, 0.0, 1.0);
-  if (u_scale.x < 0.0) return v;
-  if (v <= u_scale.x) return v * u_scale.z / max(u_scale.x, 0.00001);
-  if (v <= u_scale.y) return u_scale.z + (v - u_scale.x) * (u_scale.w - u_scale.z) / max(u_scale.y - u_scale.x, 0.00001);
-  return u_scale.w + (v - u_scale.y) * (1.0 - u_scale.w) / max(1.0 - u_scale.y, 0.00001);
-}
-float unmapScale(float v) {
-  v = clamp(v, 0.0, 1.0);
-  if (u_scale.x < 0.0) return v;
-  if (v <= u_scale.z) return v * u_scale.x / max(u_scale.z, 0.00001);
-  if (v <= u_scale.w) return u_scale.x + (v - u_scale.z) * (u_scale.y - u_scale.x) / max(u_scale.w - u_scale.z, 0.00001);
-  return u_scale.y + (v - u_scale.w) * (1.0 - u_scale.y) / max(1.0 - u_scale.w, 0.00001);
-}
-float arcBandDist(vec2 p, float r, float a0, float a1, float halfW, float roundCaps) {
-  float sweep = a1 - a0;
-  float ang = angDeg(p);
-  float rel = sweep >= 0.0 ? mod(ang - a0, 360.0) : mod(a0 - ang, 360.0);
-  float span = abs(sweep);
-  float radial = abs(length(p) - r) - halfW;
-  if (rel <= span) return radial;
-  if (roundCaps > 0.5) {
-    float ea = radians(rel - span < 360.0 - rel ? a1 : a0);
-    vec2 e = vec2(cos(ea), sin(ea)) * r;
-    return length(p - e) - halfW;
-  }
-  float along = radians(min(rel - span, 360.0 - rel)) * length(p);
-  return max(radial, along);
-}
-void main() {
-  vec2 p = px() - u_size * 0.5;
-  float rpm = clamp(u_rpm, 0.0, 1.0);
-  float endNorm = mapScale(rpm);
-  float a0 = u_arc.x;
-  float sw = u_arc.y;
-  vec4 col = vec4(0.0);
-  if (u_geo.z > 0.0 && endNorm > 0.0005) {
-    float ang = angDeg(p);
-    float rel = sw >= 0.0 ? mod(ang - a0, 360.0) : mod(a0 - ang, 360.0);
-    float n = clamp(rel / max(abs(sw), 0.00001), 0.0, 1.0);
-    float rpmAt = unmapScale(n);
-    vec4 fc = u_fill;
-    if (u_fill2.a > 0.0) fc = mix(u_fill, u_fill2, n);
-    float d;
-    if (u_seg.x < 0.5) {
-      for (int i = 0; i < 4; i++) {
-        if (u_zone[i].z > 0.5 && rpmAt >= u_zone[i].x && rpmAt < u_zone[i].y) fc = u_zonec[i];
-      }
-      d = arcBandDist(p, u_geo.w, a0, a0 + sw * endNorm, u_geo.z * 0.5, u_seg.w);
-    } else {
-      float segs = max(u_seg.y, 1.0);
-      float segSw = sw / segs;
-      float idx = floor(rel / max(abs(segSw), 0.00001));
-      float lit = floor(endNorm * segs + 0.5);
-      if (idx < lit && rel <= abs(sw)) {
-        float g = u_seg.z * 0.5;
-        float sa = a0 + segSw * idx + sign(sw) * g;
-        float sb = a0 + segSw * (idx + 1.0) - sign(sw) * g;
-        float segRpm = unmapScale((idx + 0.5) / segs);
-        for (int i = 0; i < 4; i++) {
-          if (u_zone[i].z > 0.5 && segRpm >= u_zone[i].x && segRpm < u_zone[i].y) fc = u_zonec[i];
-        }
-        d = arcBandDist(p, u_geo.w, sa, sb, u_geo.z * 0.5, u_seg.w);
-      } else {
-        d = 100000.0;
-      }
-    }
-    if (u_glow.x > 0.5) {
-      float gd = d / max(u_glow.y, 1.0);
-      col = over(col, vec4(u_glowc.rgb, u_glowc.a * 0.6 * exp(-gd * gd * 2.0) * step(0.0, d)));
-    }
-    col = over(col, vec4(fc.rgb, fc.a * cov(d)));
-  }
-  if (u_needle.x > 0.0) {
-    float a = radians(a0 + sw * endNorm);
-    mat2 rot = mat2(cos(a), -sin(a), sin(a), cos(a));
-    vec2 q = rot * p;
-    float len = u_needle.x;
-    float tail = u_needle.y;
-    float hw = u_needle.z * 0.5;
-    float nd;
-    if (u_needle.w < 0.5) {
-      float t = clamp((q.x + tail) / (len + tail), 0.0, 1.0);
-      float w = mix(hw, 0.6, t);
-      nd = max(abs(q.y) - w, max(-tail - q.x, q.x - len));
-    } else if (u_needle.w < 1.5) {
-      nd = max(abs(q.y) - hw, max(-tail - q.x, q.x - len));
-    } else {
-      float t = clamp((q.x + tail) / (len * 0.8 + tail), 0.0, 1.0);
-      float w = q.x < len * 0.8 ? mix(hw, hw * 1.6, t) : hw * 1.6 * (len - q.x) / (len * 0.2);
-      nd = max(abs(q.y) - w, max(-tail - q.x, q.x - len));
-    }
-    if (u_shadow.x > 0.5) {
-      float sd = nd / max(u_shadow.y, 1.0);
-      col = over(col, vec4(0.0, 0.0, 0.0, 0.5 * exp(-sd * sd * 2.0)));
-    }
-    col = over(col, vec4(u_needlec.rgb, u_needlec.a * cov(nd)));
-  }
   if (u_cap.y > 0.5) col = over(col, vec4(u_capc.rgb, u_capc.a * cov(length(p) - u_cap.x)));
   gl_FragColor = col;
 }
@@ -777,20 +706,72 @@ void main() {
   // Row first, with half a frame of margin, so mediump rounding can't pick the wrong row.
   float row = floor((f + 0.5) / u_cells.x);
   vec2 cell = vec2(f - row * u_cells.x, row);
-  vec2 uv = (cell + clamp(v_uv, u_texel, vec2(1.0) - u_texel)) / u_cells;
+  vec2 uv = (cell + clamp(uvDrawn(), u_texel, vec2(1.0) - u_texel)) / u_cells;
   vec4 c = texture2D(u_atlas, uv);
   gl_FragColor = vec4(c.rgb, c.a * u_opacity);
 }
 `;
 
+/** A custom icon: its picture as a mask (R8), lit in the telltale's colour. */
+export const MASK_FS = `${PRELUDE}${COMMON}
+uniform sampler2D u_mask;
+uniform vec4 u_color;
+void main() {
+  float a = texture2D(u_mask, uvDrawn()).r;
+  gl_FragColor = vec4(u_color.rgb, u_color.a * a);
+}
+`;
+
+/**
+ * A needle of your own: its picture (RGBA8, pointing right) turned by u_angle about the layer's
+ * centre, the same way NEEDLE_FS turns its drawn needle, with the cap over it.
+ */
+export const NEEDLE_IMAGE_FS = `${PRELUDE}${COMMON}
+uniform sampler2D u_tex;
+uniform float u_angle;  // deg
+uniform vec4 u_nrect;   // tailPx, lengthPx, halfHeightPx, 0
+uniform vec4 u_cap;     // radiusPx, show, 0, 0
+uniform vec4 u_capc;
+void main() {
+  vec2 p = px() - u_size * 0.5;
+  float a = radians(u_angle);
+  mat2 rot = mat2(cos(a), -sin(a), sin(a), cos(a)); // columns: turns p back by a
+  vec2 q = rot * p; // needle along +x
+  vec2 uv = vec2((q.x + u_nrect.x) / (u_nrect.x + u_nrect.y), (q.y + u_nrect.z) / (2.0 * u_nrect.z));
+  vec4 col = vec4(0.0);
+  if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) col = texture2D(u_tex, uv);
+  if (u_cap.y > 0.5) col = over(col, vec4(u_capc.rgb, u_capc.a * cov(length(p) - u_cap.x)));
+  gl_FragColor = col;
+}
+`;
+
+/**
+ * The car app's black band under a layout that ends above the cluster's own bottom strip: with the
+ * layout cut at y 646, the factory dials' lower edges and the separator line showed below it in
+ * photos of a car (another cluster project), and a band to 662 hid them. It is lower where the
+ * strip's drive mode and gear start (their tops at 660). Not part of any theme.
+ */
+export const BAND_FS = `${PRELUDE}
+uniform vec4 u_notch; // x from, x to, the band's height there (px), 0
+void main() {
+  vec2 p = uvDrawn() * u_size;
+  if (p.x >= u_notch.x && p.x < u_notch.y && p.y > u_notch.z) { gl_FragColor = vec4(0.0); return; }
+  gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+}
+`;
+
 export const SHADERS: Readonly<Record<ShaderKind, string>> = {
+  band: BAND_FS,
+  mask: MASK_FS,
+  'needle-image': NEEDLE_IMAGE_FS,
   sprite: SPRITE_FS,
   flat: FLAT_FS,
+  'flat-hole': FLAT_HOLE_FS,
+  map: MAP_FS,
   panel: PANEL_FS,
   'arc-band': ARC_BAND_FS,
   'arc-ticks': ARC_TICKS_FS,
   needle: NEEDLE_FS,
-  tachometer: TACHOMETER_FS,
   bar: BAR_FS,
   'bar-ticks': BAR_TICKS_FS,
   text: TEXT_FS,
@@ -809,6 +790,28 @@ export function declaredUniforms(src: string): string[] {
   return out;
 }
 
+/**
+ * Uniform vectors a fragment shader takes, as GLSL ES 1.00 counts them: a float, vec2, vec3 or
+ * vec4 one, a mat4 four, an array its length times that; samplers apart. OpenGL ES 2 only promises
+ * 16 and embedded chips often stop at 64: a shader of about 70 restarted a G21's KOMBI (the kit's
+ * Redline, 046ca45). The most idv7lol has drawn on a car is the shift lights' 39.
+ */
+export function uniformVectors(src: string): number {
+  const re = /uniform\s+(\w+)\s+\w+(?:\[(\d+)\])?\s*;/g;
+  let total = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src))) {
+    const type = m[1]!;
+    if (type.startsWith('sampler')) continue;
+    const per = type === 'mat4' ? 4 : type === 'mat3' ? 3 : type === 'mat2' ? 2 : 1;
+    total += per * (m[2] ? Number(m[2]) : 1);
+  }
+  return total;
+}
+
+/** Most uniform vectors a shader may take (see uniformVectors). */
+export const MAX_UNIFORM_VECTORS = 48;
+
 /** Static sanity checks on a shader source (the real compile happens on the car). */
 export function lintShader(src: string): string[] {
   const problems: string[] = [];
@@ -819,5 +822,11 @@ export function lintShader(src: string): string[] {
     if (new RegExp(`\\b${r}\\b`).test(src)) problems.push(`uses reserved uniform ${r}`);
   const names = declaredUniforms(src);
   if (names.length > 32) problems.push(`declares ${names.length} uniforms (max 32)`);
+  const vectors = uniformVectors(src);
+  if (vectors > MAX_UNIFORM_VECTORS)
+    problems.push(`takes ${vectors} uniform vectors (max ${MAX_UNIFORM_VECTORS})`);
+  // Leaving a loop early around texture reads is suspected of restarting a KOMBI (another cluster
+  // project rewrote such a shader without the loop); none of ours does it, and none should.
+  if (/\bbreak\s*;/.test(src)) problems.push('leaves a loop with break');
   return problems;
 }

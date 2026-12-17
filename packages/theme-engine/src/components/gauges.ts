@@ -50,9 +50,7 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
     const sweep = p.sweepAngle;
     const angleAt = (n: number) => {
       const raw = clamp(n, 0, 1);
-      const position = p.scale
-        ? mapGaugeScale(min + raw * (max - min), min, max, p.scale)
-        : raw;
+      const position = p.scale ? mapGaugeScale(min + raw * (max - min), min, max, p.scale) : raw;
       return start + sweep * position;
     };
     const ccw = sweep < 0;
@@ -98,11 +96,7 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
     }
 
     const mappedNorm =
-      value === undefined
-        ? 0
-        : p.scale
-          ? mapGaugeScale(value, min, max, p.scale)
-          : norm;
+      value === undefined ? 0 : p.scale ? mapGaugeScale(value, min, max, p.scale) : norm;
     if (p.fill.show && value !== undefined && mappedNorm > 0) {
       const box = { x: cx - bandRadius, y: cy - bandRadius, w: bandRadius * 2, h: bandRadius * 2 };
       const baseFill =
@@ -119,7 +113,10 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
           const cuts = [
             0,
             norm,
-            ...p.fill.zones.flatMap((z) => [normalize(z.from, min, max), normalize(z.to, min, max)]),
+            ...p.fill.zones.flatMap((z) => [
+              normalize(z.from, min, max),
+              normalize(z.to, min, max),
+            ]),
           ]
             .filter((n) => n >= 0 && n <= norm)
             .sort((a, b) => a - b)
@@ -128,14 +125,14 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
             const from = cuts[i]!;
             const to = cuts[i + 1]!;
             if (to <= from) continue;
-            const sample = min + ((from + to) * 0.5) * (max - min);
+            const sample = min + (from + to) * 0.5 * (max - min);
             ctx.strokeStyle = zoneColorAt(sample) as string;
             ctx.beginPath();
             ctx.arc(cx, cy, bandRadius, angleAt(from) * DEG, angleAt(to) * DEG, ccw);
             ctx.stroke();
           }
         } else {
-          ctx.strokeStyle = baseFill as string | CanvasGradient;
+          ctx.strokeStyle = baseFill;
           ctx.beginPath();
           ctx.arc(cx, cy, bandRadius, angleAt(0) * DEG, angleAt(norm) * DEG, ccw);
           ctx.stroke();
@@ -152,7 +149,7 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
           const segValue = p.scale
             ? unmapGaugeScale((i + 0.5) / n, min, max, p.scale)
             : min + ((i + 0.5) / n) * (max - min);
-          ctx.strokeStyle = zoneColorAt(segValue) as string | CanvasGradient;
+          ctx.strokeStyle = zoneColorAt(segValue);
           ctx.beginPath();
           ctx.arc(cx, cy, bandRadius, a0 * DEG, a1 * DEG, ccw);
           ctx.stroke();
@@ -227,7 +224,24 @@ export const arcGaugeRenderer: ComponentRenderer<ArcGaugeComponent> = {
     }
 
     // Needle
-    if (p.needle.show && value !== undefined) {
+    const needlePic = p.needle.image ? rc.options.images?.get(p.needle.image) : undefined;
+    if (p.needle.show && value !== undefined && needlePic) {
+      // a needle of your own: the picture, pointing right, from the tail to the tip
+      const len = p.needle.length * R;
+      const tail = p.needle.tail * R;
+      const half = ((len + tail) * needlePic.height) / needlePic.width / 2;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angleAt(norm) * DEG);
+      ctx.drawImage(needlePic.image, -tail, -half, len + tail, half * 2);
+      ctx.restore();
+      if (p.needle.cap.show && p.needle.cap.radius > 0) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, p.needle.cap.radius, 0, Math.PI * 2);
+        ctx.fillStyle = rc.color(p.needle.cap.color);
+        ctx.fill();
+      }
+    } else if (p.needle.show && value !== undefined) {
       const a = angleAt(norm);
       ctx.save();
       ctx.translate(cx, cy);

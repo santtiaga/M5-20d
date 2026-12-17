@@ -1,4 +1,5 @@
 import type { Binding, Color, Condition, Theme, Zone } from '@idv7lol/theme-schema';
+import type { PreviewPrim } from './preview.js';
 
 /** Severity of a validation finding. Errors block compilation. */
 export type Severity = 'error' | 'warning' | 'info';
@@ -35,14 +36,18 @@ export type ShaderKind =
   | 'arc-band'
   | 'arc-ticks'
   | 'needle'
-  | 'tachometer'
   | 'bar'
   | 'bar-ticks'
   | 'text'
   | 'shiftlights'
   | 'telltale'
   | 'panel'
-  | 'sprite';
+  | 'sprite'
+  | 'band'
+  | 'mask'
+  | 'needle-image'
+  | 'map'
+  | 'flat-hole';
 
 /** A static uniform: numbers sent once when the layer is made. */
 export type StaticUniforms = Record<string, number[]>;
@@ -62,10 +67,20 @@ export interface CompiledBinding extends Binding {
   unitSymbol: string;
 }
 
+/** Normalised piecewise-linear gauge scale: [norm(value1), norm(value2), position1, position2]. */
+export type CompiledGaugeScale = [number, number, number, number];
+
 /** How the runtime derives dynamic state for a piece. */
 export type Dynamic =
-  | { kind: 'norm'; uniform: string; binding: CompiledBinding }
-  | { kind: 'angle'; uniform: string; binding: CompiledBinding; from: number; sweep: number }
+  | { kind: 'norm'; uniform: string; binding: CompiledBinding; scale?: CompiledGaugeScale }
+  | {
+      kind: 'angle';
+      uniform: string;
+      binding: CompiledBinding;
+      from: number;
+      sweep: number;
+      scale?: CompiledGaugeScale;
+    }
   | {
       kind: 'text';
       binding?: CompiledBinding;
@@ -153,6 +168,21 @@ export interface CompiledPiece {
   dynamics: Dynamic[];
   visibleWhen?: Condition;
   animations: CompiledAnimation[];
+  /** Part of an alert (CompiledAlert.id): shown only while that alert wins. */
+  alert?: string;
+  /**
+   * A picture the layer samples as `sampler` (a custom icon's mask, a needle picture): `file` in
+   * the bundle, R8 or RGBA8, `w`×`h`. The car app makes it an asset of its own and binds it.
+   */
+  texture?: { file: string; format: 'r8' | 'rgba8'; w: number; h: number; sampler: string };
+}
+
+/** An alert: its pieces show while `when` holds and no alert of a higher priority does. */
+export interface CompiledAlert {
+  id: string;
+  priority: number;
+  flash: boolean;
+  when?: Condition;
 }
 
 export interface CompiledImage {
@@ -163,11 +193,16 @@ export interface CompiledImage {
   w: number;
   h: number;
   z: number;
-  /** Image width/height of the RGBA data. */
+  /** Image width/height of the pixel data. */
   iw: number;
   ih: number;
-  /** File name of the raw RGBA8 data in the bundle. */
+  /** File name of the pixel data in the bundle: raw RGBA8, or etc2rgba blocks with `format`. */
   file: string;
+  /**
+   * `etc2rgba` for an animation's atlas (cluster-render 0.5.9): ETC2 RGBA with EAC alpha, one
+   * byte a pixel, sent once as an asset. Absent: raw RGBA8.
+   */
+  format?: 'etc2rgba';
   opacity: number;
   rotation: number;
   /** Rotation pivot in pixels from the layer's top-left. */
@@ -212,11 +247,60 @@ export interface CompiledTheme {
   shaders: Record<string, string>;
   pieces: CompiledPiece[];
   images: CompiledImage[];
+  /** Alerts in layout order (pieces carry their alert's id). */
+  alerts?: CompiledAlert[];
   /** Every signal the runtime must subscribe to. */
   signals: string[];
   /** Layer count including images. */
   layers: number;
+  /** A sketch of the theme for the car app's own page (preview.ts). */
+  preview?: PreviewPrim[];
+  /**
+   * The same sketch with the theme's pictures as mosaics, when it has pictures. Apart from
+   * `preview` because car apps before 0.2.17 keep only the first 160 shapes of that one and know
+   * no mosaic tiles: they go on drawing `preview`.
+   */
+  sketch?: PreviewPrim[];
+  /**
+   * The pieces that differ when the driver wants other units (theme-schema unit-systems.ts):
+   * `speed` for mph and miles, `temperature` for °F, `pressure` for psi. Each maps a piece's `key`
+   * to that piece in those units; the car app swaps them in place. A piece is in one group at
+   * most. Absent: the theme has nothing in that unit, or shows it in a unit of its author's
+   * choice. Car apps before 0.2.18 ignore it.
+   */
+  units?: Partial<Record<'speed' | 'temperature' | 'pressure', Record<string, CompiledPiece>>>;
+  /**
+   * Options inside the theme and readout slots (theme-schema options.ts), as the car app swaps
+   * them (apps/idv7lol/options.js). The pieces, pictures and palette colours are the theme's with
+   * every option at its default. Car apps without options.js (0.2.34 and older) show the defaults.
+   */
+  options?: CompiledOption[];
   warnings: Finding[];
+}
+
+/** One value of a compiled option: what it changes against the theme with every default. */
+export interface CompiledOptionValue {
+  id: string;
+  label: string;
+  /** Slots: the signal it shows. */
+  signal?: string;
+  /** Pieces this value changes, by key (same shader and picture as the theme's). */
+  pieces?: Record<string, CompiledPiece>;
+  /** Pictures this value changes (place, opacity, turn), by key. */
+  images?: Record<string, CompiledImage>;
+  /** Palette id → token → colour for every token the option sets. */
+  palettes?: Record<string, Record<string, string>>;
+  /** Of `pieces`, the ones that differ in other units (as CompiledTheme.units). */
+  units?: Partial<Record<'speed' | 'temperature' | 'pressure', Record<string, CompiledPiece>>>;
+}
+
+export interface CompiledOption {
+  id: string;
+  label: string;
+  kind: 'choice' | 'slot';
+  /** The value the theme's own pieces show. */
+  default: string;
+  values: CompiledOptionValue[];
 }
 
 export interface BundleFile {

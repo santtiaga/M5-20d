@@ -40,12 +40,7 @@ export interface GaugeScale {
 }
 
 /** Map a gauge value through a validated, three-part piecewise-linear scale. */
-export function mapGaugeScale(
-  value: number,
-  min: number,
-  max: number,
-  scale: GaugeScale,
-): number {
+export function mapGaugeScale(value: number, min: number, max: number, scale: GaugeScale): number {
   const n = normalize(value, min, max);
   if (
     !(min < scale.value1 && scale.value1 < scale.value2 && scale.value2 < max) ||
@@ -54,9 +49,10 @@ export function mapGaugeScale(
     return n;
   const a = normalize(scale.value1, min, max);
   const b = normalize(scale.value2, min, max);
-  if (n <= a) return (n / a) * scale.position1;
-  if (n <= b)
-    return scale.position1 + ((n - a) / (b - a)) * (scale.position2 - scale.position1);
+  if (n === a) return scale.position1;
+  if (n === b) return scale.position2;
+  if (n < a) return (n / a) * scale.position1;
+  if (n < b) return scale.position1 + ((n - a) / (b - a)) * (scale.position2 - scale.position1);
   return scale.position2 + ((n - b) / (1 - b)) * (1 - scale.position2);
 }
 

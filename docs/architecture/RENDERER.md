@@ -36,15 +36,122 @@ theme.json ──compiler──▶ pieces (GLSL ES 1.00 + uniforms) ──runtim
 
 idv7lol targets `panel`. Since cluster-render 0.5.1 the panel has its own scene id,
 0x010004f8, so the panel and the HUD can show at the same time (upstream: "reported on one
-car"). If the cluster refuses that id, or the mapping guard turns it off, the panel falls back
-to 0x01000400, the HUD's, and then the two can't show together, as before 0.5.1
-(`cluster-render.conf`, `panel_scene_id` / `panel_fallback_scene_id`). The guard keeps the
-fallback once the panel's id has had two strikes, until `cluster-render guard-reset` (root, SSH)
-or a new cluster-render version (idrive-apps #128, #54).
+car"). If the cluster refuses that id, the panel falls back to 0x01000400, the HUD's, and then
+the two can't show together, as before 0.5.1 (`cluster-render.conf`, `panel_scene_id` /
+`panel_fallback_scene_id`). Since 0.5.12 that lasts until the service restarts. Before it, a
+mapping guard counted a strike when the display service went away within 10 s of a mapping and
+kept the fallback (or turned the target off) for good after two, until `cluster-render
+guard-reset`; 0.5.12 removed the guard, its file and `guard-reset`, and a drop is one log line
+(idrive-apps #128, #54; commit 0534f04).
 
-idv7lol requires cluster-render **0.5.2** or newer: before 0.5.2, stopping a renderer-side
-animation left RAMSES 19's animation system broken, and the next request for the target crashed
-the service (idrive-apps #132, fixed in 0.5.2). The car app starts and stops animations.
+idv7lol requires cluster-render **0.8.7** or newer since car app 0.2.21 (0.6.9 before): its
+client is the one of that release (idrive-apps 7dd5e04, copied verbatim), and the map window
+below needs 0.8.2. What the releases up to 0.6.9 fixed, which is why that was the floor:
+
+- before 0.5.2, stopping a renderer-side animation left RAMSES 19's animation system broken, and
+  the next request for the target crashed the service (idrive-apps #132). The car app starts and
+  stops animations.
+- 0.5.5 and 0.5.6 ask again for a scene the cluster accepted and then never mapped: a cluster
+  that is still starting, or a lock that unmapped a parked scene, left the panel blank until the
+  next request (idrive-apps #147, #151).
+- 0.5.9: a layer sampling a texture the renderer refused is in error and no longer wants its
+  target, as every other layer in error (idrive-apps #159). The panel stays while other layers
+  want it; if the glyph atlas, which every text samples, were refused, the layout would keep only
+  its shapes. The car app sends an animation's refused ETC2 atlas again as `rgba8`.
+- 0.6.3: an image layer stays hidden in each new scene until its first whole write has gone, so
+  no flush shows its buffer before it holds the picture (commit 93d31ef, documented in d7450ea).
+  The car app makes its picture layers first and writes their pixels after.
+- 0.6.4: a shown scene the KOMBI removes while the upload cap is above 4000 KB/s bars that cap
+  level until the service restarts, and a fetch the KOMBI fails within 1 s after such a removal
+  is asked again (up to four times) (commit 44934a6, mgu-store #292). Pictures and animations may
+  upload more slowly for the rest of that run; the car app logs the `budget` event.
+- 0.6.5: that lower level is remembered across drives (`/var/opt/cluster-render/state/upload-ceiling`),
+  so a later drive starts there instead of losing the scene again on the way up; after three
+  clean drives the service tries one step higher (commit b163331, mgu-store #292). The `budget`
+  event has no field for the remembered level, so the car app shows only what the event carries.
+- 0.6.6: a slot the cluster locks during a warning or with a door open no longer drops the scene:
+  it stays fetched and is mapped again, without a new fetch, at the first report of the slot
+  unlocked; a lock longer than 3 min releases it and the scene is asked for whole (commit 996bb41).
+  Nothing changes in the client. Not tested in a vehicle with idv7lol.
+- 0.6.7: a video layer's optional `always_packed` (commit fe9dc44), which idv7lol does not use.
+- 0.6.9: a fetch the KOMBI accepts and never completes is given up at 5 s; from the second in a
+  row the scene is unpublished and published fresh at the next request, and every third in a row
+  the display framework reconnects, at most once a minute. At start-up the first request waits
+  until the stock HMI's content is mapped, or 10 s, so it does not race the KOMBI's own first
+  fetches (commit d431c87). Nothing changes in the client. Not tested in a vehicle with idv7lol.
+- After 0.6.9, not in a release yet: a `host` message may ask for an edge on the hosted picture
+  (`edge_top`, `edge_bottom`, `edge_fade`, `edge_dim`, `edge_blur`) from a service whose hello
+  has `host_edge` 1 (commit 243da9b). idv7lol sends no edge.
+- 0.7.0 `preload`, 0.8.0 `others_fps` (bandwidth for a layer), 0.8.1 render state, mipmaps and
+  samplers, 0.8.3 canvases, 0.8.5 eased animations, part hierarchies, instances, cube maps,
+  shared values and a text helper, 0.8.6 instances on by default on iDrive 7: all in the client,
+  none used by idv7lol yet.
+- 0.8.2: **hosting from layers**. A client that draws a target with layers only hosts another
+  target there: `host` with `into` (PROTOCOL.md "Hosting from layers"), to a service whose hello
+  has `host_layers` 1. idv7lol uses it for a theme's map window: `host` into `panel` of target
+  `map` at the window's rect, with the middle part of the map in the window's proportions
+  (`src_x`, `src_y`, `src_w`, `src_h`, from the `map:WxH` of the hello's `targets`), and `unhost`
+  before the layout's layers go. The service draws the producer's picture just under the
+  client's lowest layer over the rect, so the compiler cuts the rectangles under the window open
+  (`flat-hole` shader). The `hosting` event says whether the host is `live` or `waiting` and why;
+  the window's own layer keeps its fill until it is live (`u_on`). A producer that follows hosts
+  is needed for anything to show (waze-on-cluster). Not tested in a vehicle.
+- 0.8.4: the cluster map no longer disappears about 2 s after it shows when a cluster theme is
+  installed and the car's logging has RAMSES's messages off. 0.8.7: a finished session's
+  animations are freed on iDrive 7.
+- 0.8.8 to 0.8.12 (the client idv7lol carries is 0.8.12's; none of this is required, and only
+  text layers are used, behind a setting, see "Text layers" below):
+  video frames through shared memory; 0.8.9 a map the cluster stops drawing while DLT is off is
+  asked for again within about 2 s, and a scene file's animation sequences can be played
+  (`--play`, `--skip`); 0.8.10 `over_order`; 0.8.11 **text layers**: a font sent once, then only
+  strings, up to 256 glyphs a line, the hello's `text` 1 says the service takes them; 0.8.12
+  `--skip` on iDrive 7.
+- 0.8.13 and 0.8.14 (the client idv7lol carries is 0.8.14's since car app 0.2.26; not used or
+  required): the service runs in the head unit's slice for standard services; a host from layers
+  sent with `hide` and `shown` 0 hides the hosted picture while its target is on screen, the
+  hello's `host_hide` 1 says the service takes it; a video layer's `fresh_ms`.
+- 0.8.15 to 0.8.19 (the client idv7lol carries is 0.8.19's since car app 0.2.32; not used or
+  required): uploads paced from the start, DCSM heartbeats on iDrive 7, and **cut-outs**
+  (PROTOCOL.md "Cut-outs"): `cutout(target, rect, id)` opens a window through every layer of a
+  target, at most 8 a target, so what the display draws below shows there; the hello's `cutout`
+  1 says the service takes them. Car app 0.2.35 opens one over BMW's Check Control pop-up
+  (`check_control.js`, rect 740, 570, 580, 150 from james10424/idrive7-custom) while the
+  cluster's message list (KombiIF `statusMenuCCMessage`) holds a new message. Not tested in a
+  vehicle.
+- 0.8.20 to 0.9.7 (the client idv7lol carries is 0.9.7's since car app 0.2.36; not required).
+  0.9.0 changes two things a layout feels on iDrive 7:
+  - **shader pacing**: the cluster gets new app shaders in bursts of up to 16 and the rest a few at
+    a time, so a theme with many different pieces can appear in parts, for a second or so, instead
+    of stalling the cluster;
+  - **quarantine**: an app whose layers keep making the cluster restart is kept off it until the
+    next ignition cycle and gets a `quarantine` event with the reason. The client then sends
+    nothing. The car app shows it on its page as "Stopped by the renderer".
+
+  0.9.4 shows BMW's own map again when the cluster hid its slot after a head-unit restart.
+
+Reported elsewhere, cause unknown: james10424/idrive7-custom logged the cluster leaving the car's
+network during a drive (once 7 min 44 s in) and staying without app layers until it restarted.
+That project added a button that restarts the cluster over diagnostics (UDS ECUReset). idv7lol has
+none and won't: it would be a command to an ECU. Switching the car off and on does the same.
+
+## Text layers (car app 0.2.25, off by default)
+
+PROTOCOL.md "Text" (cluster-render 0.8.11): a client sends a font once, an `r8` atlas and a table
+`code:x,y,w,h,left,top,advance` in whole atlas pixels with `line` and `sdf`, and a text layer
+(`layer` with `kind` `text`: `font`, `max`, `align`, `spacing`, `size`, `color`, `text`) draws one
+line from it; a `text` message sets its string or its style. Such a layer takes no `uniform`,
+`bind` or `link`. The client holds fonts and text layers until a hello with `text` 1.
+
+With the setting _Texts drawn by the renderer_ on and such a hello, `apps/idv7lol/engine.js` makes
+the font over the glyph atlas it already sends (`fontTable()` in `text.js`: each glyph's box is
+its 56x64 cell, `line` 64, `sdf` 8, the atlas's spread) and makes a text layer, not an effect
+layer with the `text` shader, of each piece that is one plain line: one colour, one size, no
+glow, no animation (`plainLine()`). Its `size` is the piece's height, so a layer cut at the bottom
+strip keeps its line's height. `textLine()` gives the string (only glyphs the font has) and a
+`spacing` that makes the line as wide as `layoutLine()` makes it. Palette, zone and manual-gear
+colours go as the layer's `color`. The layout is made again, the other way, when the setting
+changes, when a renderer with or without `text` connects, and for good as effect layers once the
+renderer refuses a font or a text layer or reports one in `error`. Not tested in a vehicle.
 
 ## iDrive 8 (not supported by idv7lol)
 
@@ -66,13 +173,22 @@ ignored (forward compatible).
 exclusive, time`, plus `guide_hold` (iDrive 7 `map` only) and `yield` (0.5.3, targets with
   yield slots, today `hud`: 0 keeps the layer over the stock HMI's pop-ups). idv7lol uses
   neither; on `panel` the factory telltales and pop-ups always stay on top.
-- `asset`: `r8`/`rgba8` textures ≤ 2048², sampled by effects (`bind`). idv7lol uploads one R8
-  glyph atlas.
+- `asset`: `r8`/`rgba8` textures ≤ 2048², and from 0.5.9 `etc2rgba`/`etc2rgb` (ETC2, w and h
+  multiples of 4, sent once, charged once to the pixel memory), sampled by effects (`bind`).
+  idv7lol uploads one R8 glyph atlas, and each animation's frames as one `etc2rgba` atlas of at
+  most 2048×1024 (the size upstream's ETC2 test drew on the instrument cluster, TEST-ETC2.md). If
+  the renderer refuses an ETC2 texture, the sampling layer goes to `error` with
+  `asset N: the renderer refused its WxH etc2rgba texture`; the car app then decodes the atlas
+  (`apps/idv7lol/etc2.js`) and sends it again as `rgba8`.
 - `uniform`: `v` = 1–4 numbers, or with `type` (`float|vec2|vec3|vec4|mat4`) arrays up to 1024
   numbers. A name the shader lacks is silently dropped.
 - `animate`: renderer-side keyframes (`keys "t:v,…"`, `loop`, `interp`) on `rotate`,
-  `translate`, `scale` or a `uniform`; `time: 1` on an effect drives `u_time` from the KOMBI
-  clock. Nothing has to be sent per frame for decorative motion.
+  `translate`, `scale` or a `uniform`; `time: 1` on an effect is meant to drive `u_time` from the
+  renderer's clock, but another cluster project found it never ran on a car and sends `u_time`
+  itself (eroobeeroo/idrive7-cluster-info 58c58ee); idv7lol uses no `u_time`. A finished animation
+  holds its last key and starts again when the scene is published again, so the car app stops its
+  start-up sweep's animations once it is over. Nothing has to be sent per frame for decorative
+  motion.
 - `drop` releases a layer; closing the socket releases everything.
 
 ## Limits (cluster-render ≥ 0.4.2, server-enforced)
@@ -83,8 +199,8 @@ exclusive, time`, plus `guide_hold` (iDrive 7 `map` only) and `yield` (0.5.3, ta
 | Uniforms per layer       | 32 (reference tests assert ≤ 30)                                                                    |
 | Floats per layer         | 4096; ≤ 1024 per array uniform                                                                      |
 | Animations per layer     | 16                                                                                                  |
-| Assets                   | 16 per client / 32 total, ≤ 16 MiB CPU pixel memory                                                 |
-| Video layers             | 2 (0.5.x)                                                                                           |
+| Assets                   | 16 per client / 32 total, ≤ 16 MiB pixel memory; image layers and uncompressed assets count twice   |
+| Video layers             | 8 for all clients, composed into 2 display buffers (0.5.7)                                          |
 | Clients / binds          | 16 clients; 32 binds (0.5.x)                                                                        |
 | Layer geometry           | x,y ±4096; w,h 1..4096; opacity 0..1; rotate ±36000°                                                |
 | Bandwidth                | shared budget, ceiling 5500 KB/s (8000 flashed the cluster black); `budget` events announce the cap |
@@ -140,21 +256,21 @@ X4 M) but has **not measured these zones there yet**.
 Other projects report more, measured on their cars or from photos. idv7lol shows them in the
 Studio as hints (info zones, no findings) until someone checks them:
 
-| Zone                         | Rect (x, y, w, h)  | Source                                                                                                 |
-| ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------ |
-| Bottom strip                 | 0, 646, 1920, 74   | Cluster Layouts ends layouts at `STRIP_Y = 646` so the cluster doesn't draw black boxes; bimmer-lab #5 |
-| M cars: two cluster boxes    | 793, 289, 246, 92  | Cluster Layouts `M_BOXES`, "from one photo of a car" (±10 px)                                          |
-|                              | 1223, 328, 171, 78 |                                                                                                        |
-| Driver camera notch (if any) | 740, 128, 440, 19  | cruzen991/Cluster: the notch reaches y ≈ 147                                                           |
+| Zone                         | Rect (x, y, w, h)  | Source                                                                                                                   |
+| ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Bottom strip                 | 0, 646, 1920, 74   | Cluster Layouts ends layouts at `STRIP_Y = 646` so the cluster doesn't draw black boxes; bimmer-lab #5, idrive-apps #199 |
+| M cars: two cluster boxes    | 793, 289, 246, 92  | Cluster Layouts `M_BOXES`, "from one photo of a car" (±10 px)                                                            |
+|                              | 1223, 328, 171, 78 |                                                                                                                          |
+| Driver camera notch (if any) | 740, 128, 440, 19  | cruzen991/Cluster: the notch reaches y ≈ 147                                                                             |
 
 ## Recovery and risks
 
 - `drop` / socket close / SIGTERM release layers; the Store's uninstall removes
   `/var/opt/cluster-render`.
 - Real risks documented upstream: a crashing _service_ restarts the head unit; a bad slot
-  mapping restarts the cluster or HUD (guard file at `/var/opt/cluster-render/state/guard.txt`,
-  reset with `cluster-render guard-reset` as root). idv7lol only uses the allow-listed `panel`
-  target and never sends custom scene ids.
+  mapping restarts the cluster or HUD. (The guard file and `cluster-render guard-reset` are gone
+  since 0.5.12; the service removes an old guard file at start.) idv7lol only uses the
+  allow-listed `panel` target and never sends custom scene ids.
 - Vehicle data does **not** come from cluster-render: the app reads SOME/IP fields through
   the OAP SDK proxies declared in its manifest (see `docs/developer/SIGNALS.md`).
 
@@ -172,10 +288,16 @@ Studio as hints (info zones, no findings) until someone checks them:
 
 ## Versions seen
 
-| Component       | Version      | Note                                                                                             |
-| --------------- | ------------ | ------------------------------------------------------------------------------------------------ |
-| cluster-render  | 0.4.2, 0.4.3 | 0.4.2 raised layers from 8 to 64/96; 0.4.3 zero-copy receive                                     |
-| cluster-render  | 0.5.0–0.5.5  | 0.5.0 scene files (off by default); 0.5.1 panel's own scene id; 0.5.3 `yield`; 0.5.4–0.5.5 fixes |
-| Cluster Layouts | 0.13.2       | requires cluster-render 0.4.2, idrive7-renderd 2.1.7, mgu-inputgate 1.0.0                        |
-| Cluster Layouts | 0.28.1       | still requires cluster-render 0.4.2; PolyForm Noncommercial since commit `10cefda`               |
-| mgu-deploy      | 0.7.11       | pinned by waze-on-cluster                                                                        |
+| Component       | Version      | Note                                                                                                                                          |
+| --------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| cluster-render  | 0.4.2, 0.4.3 | 0.4.2 raised layers from 8 to 64/96; 0.4.3 zero-copy receive                                                                                  |
+| cluster-render  | 0.5.0–0.5.5  | 0.5.0 scene files (off by default); 0.5.1 panel's own scene id; 0.5.3 `yield`; 0.5.4–0.5.5 fixes                                              |
+| cluster-render  | 0.5.6–0.5.9  | 0.5.6 re-ask of an accepted, unmapped scene; 0.5.7 video compose; 0.5.8 exclusive; 0.5.9 ETC2                                                 |
+| cluster-render  | 0.5.10–0.6.4 | 0.5.12 no mapping guard; 0.6.0 scene hosts; 0.6.3 images hidden until written; 0.6.4 upload cap                                               |
+| cluster-render  | 0.6.5–0.6.9  | 0.6.5 upload ceiling kept across drives; 0.6.6 scene kept through a slot lock; 0.6.9 stalled fetch recovered (required)                       |
+| cluster-render  | 0.7.0–0.8.7  | 0.8.2 hosting from layers (the map window); 0.8.4 map kept with a theme installed; 0.8.7 session memory freed (required)                      |
+| cluster-render  | 0.8.8–0.8.12 | 0.8.9 map asked for again with DLT off; 0.8.11 text layers; client copied, nothing of it required                                             |
+| mgu-deploy      | 0.8.27       | required by idv7lol (0.8.16 safe mode, 0.8.19 MainApp 6.4.8, 0.8.21 manifest check, 0.8.26 safe mode counts every start, 0.8.27 fewer writes) |
+| Cluster Layouts | 0.13.2       | requires cluster-render 0.4.2, idrive7-renderd 2.1.7, mgu-inputgate 1.0.0                                                                     |
+| Cluster Layouts | 0.28.1       | still requires cluster-render 0.4.2; PolyForm Noncommercial since commit `10cefda`                                                            |
+| mgu-deploy      | 0.7.11       | pinned by waze-on-cluster                                                                                                                     |

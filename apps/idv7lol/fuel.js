@@ -136,4 +136,94 @@ class FuelGauge {
   }
 }
 
-module.exports = { FuelGauge, parseTank, STABLE_MS, OBD_FRESH_MS };
+// BMW's vehicle state (VehicleCondition.statusConditionVehicle, numbered as kit/car.js does) with
+// the car switched on: 7 ignition on, 8 getting ready to drive, 10 ready to drive or driving (a
+// hybrid with its engine off too), 12 switching off. In the others (1, 2 parked; 3 standby with
+// nobody in the car; 5 someone in it, ignition off) a diagnostic request through the gateway wakes
+// the car's networks, and asked often enough they never sleep.
+const SWITCHED_ON = [7, 8, 10, 12];
+const ACTIVE_NOW_MS = 30000; // moved or ran this recently: on, whatever the state said last
+const ACTIVE_RECENT_MS = 180000; // no state told yet: on this long after the car last moved or ran
+
+/**
+ * Whether the car is switched on, so the engine unit may be asked for the fuel percentage.
+ * note(state) with each vehicle state the car sends; sample(km/h, rpm, now) with each reading.
+ */
+class CarAwake {
+  constructor() {
+    this.condition = undefined;
+    this.activeAt = -Infinity;
+  }
+
+  /** A state number, or null when the car says it has none it can tell (then activity decides). */
+  note(condition) {
+    if (condition === null) this.condition = undefined;
+    else if (isNum(condition)) this.condition = condition;
+  }
+
+  sample(speed, rpm, now) {
+    if ((isNum(speed) && speed > 1) || (isNum(rpm) && rpm > 400)) this.activeAt = now;
+  }
+
+  on(now) {
+    if (now - this.activeAt < ACTIVE_NOW_MS) return true;
+    if (this.condition !== undefined) return SWITCHED_ON.indexOf(this.condition) >= 0;
+    return now - this.activeAt < ACTIVE_RECENT_MS;
+  }
+}
+
+const REFUEL_LITRES = 5; // the tank this much over its lowest since the last refuel: a refuel
+const REFUEL_MAX_KMH = 3; // only while standing (fuel sloshing while driving moves the level a litre or two)
+
+/**
+ * The distance since the last refuel, from the cluster's odometer and tank litres (both whole numbers).
+ * A refuel is the tank REFUEL_LITRES over its lowest since the last one while the car stands. Until the
+ * first refuel is seen it counts from the first odometer reading. Its state is kept (save) so it survives
+ * restarts. update() returns the km, or null while the odometer isn't known.
+ */
+class RefuelTrip {
+  /** opts: { state ({ odometerKm, lowLitres }), save(state) } */
+  constructor(opts) {
+    const o = opts || {};
+    const st = o.state || {};
+    this.save = o.save || (() => {});
+    this.startKm = isNum(st.odometerKm) ? st.odometerKm : null;
+    this.low = isNum(st.lowLitres) ? st.lowLitres : null;
+  }
+
+  update(litres, odometerKm, speedKmh, now) {
+    if (!isNum(odometerKm)) return null;
+    let changed = false;
+    if (this.startKm === null || odometerKm < this.startKm) {
+      this.startKm = odometerKm; // first reading, or another car / cluster
+      changed = true;
+    }
+    if (isNum(litres)) {
+      const standing = !isNum(speedKmh) || speedKmh < REFUEL_MAX_KMH;
+      if (this.low === null) {
+        this.low = litres;
+        changed = true;
+      } else if (standing && litres >= this.low + REFUEL_LITRES) {
+        this.startKm = odometerKm;
+        this.low = litres;
+        this.refuelAt = now;
+        changed = true;
+      } else if (litres < this.low) {
+        this.low = litres;
+        changed = true;
+      }
+    }
+    if (changed) this._save();
+    return odometerKm - this.startKm;
+  }
+
+  _save() {
+    try {
+      this.save({ odometerKm: this.startKm, lowLitres: this.low });
+    } catch (_e) {
+      /* the next change saves again */
+    }
+  }
+}
+
+module.exports = { FuelGauge, CarAwake, RefuelTrip, parseTank, STABLE_MS, OBD_FRESH_MS };

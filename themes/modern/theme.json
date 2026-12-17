@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "idv7lol-modern",
   "name": "IDV7LOL Modern",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "idv7lol contributors",
   "description": "Minimalist digital instrumentation: a thin rev bar along the top, a large speed readout, the gear beside it and a row of data cards. Clean lines and high legibility.",
   "license": "GPL-3.0-or-later",
@@ -652,6 +652,131 @@
         "format": "0,0",
         "style": { "size": 22, "color": "$text-muted", "align": "right", "baseline": "middle" }
       }
+    }
+  ],
+  "options": [
+    {
+      "id": "dials",
+      "label": "Dial colour",
+      "values": [
+        {
+          "id": "palette",
+          "label": "As the palette"
+        },
+        {
+          "id": "cyan",
+          "label": "Cyan",
+          "colors": {
+            "accent": "#19d3c5"
+          }
+        },
+        {
+          "id": "amber",
+          "label": "Amber",
+          "colors": {
+            "accent": "#ffb020"
+          }
+        },
+        {
+          "id": "red",
+          "label": "Red",
+          "colors": {
+            "accent": "#ff3355"
+          }
+        }
+      ]
+    },
+    {
+      "id": "background",
+      "label": "Background",
+      "values": [
+        {
+          "id": "black",
+          "label": "Black"
+        },
+        {
+          "id": "midnight",
+          "label": "Midnight blue",
+          "colors": {
+            "background": "#06101c"
+          }
+        },
+        {
+          "id": "graphite",
+          "label": "Graphite",
+          "colors": {
+            "background": "#121417"
+          }
+        }
+      ]
+    },
+    {
+      "id": "left-panel",
+      "label": "First panel",
+      "kind": "slot",
+      "targets": ["card-oil"],
+      "default": "engine.oil.temp",
+      "values": [
+        {
+          "id": "engine.oil.temp",
+          "label": "Oil",
+          "signal": "engine.oil.temp"
+        },
+        {
+          "id": "transmission.oil.temp",
+          "label": "Gearbox",
+          "signal": "transmission.oil.temp",
+          "set": [
+            {
+              "component": "card-oil",
+              "set": {
+                "props.zones": []
+              }
+            }
+          ]
+        },
+        {
+          "id": "engine.intake.temp",
+          "label": "Intake",
+          "signal": "engine.intake.temp",
+          "set": [
+            {
+              "component": "card-oil",
+              "set": {
+                "props.zones": []
+              }
+            }
+          ]
+        },
+        {
+          "id": "engine.boost",
+          "label": "Boost",
+          "signal": "engine.boost",
+          "set": [
+            {
+              "component": "card-oil",
+              "set": {
+                "props.zones": [],
+                "props.format": "0.0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "electrical.battery.voltage",
+          "label": "Battery",
+          "signal": "electrical.battery.voltage",
+          "set": [
+            {
+              "component": "card-oil",
+              "set": {
+                "props.zones": [],
+                "props.format": "0.0"
+              }
+            }
+          ]
+        }
+      ]
     }
   ],
   "meta": { "createdWith": "idv7lol", "tags": ["digital", "minimal"], "preview": "preview.png" }

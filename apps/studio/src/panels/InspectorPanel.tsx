@@ -12,13 +12,20 @@ import type {
   Theme,
   Zone,
 } from '@idv7lol/theme-schema';
-import { getProfile, getSignal, profileHasSignal, unitSymbol } from '@idv7lol/vehicle-signals';
+import {
+  PROFILES,
+  getProfile,
+  getSignal,
+  profileHasSignal,
+  unitSymbol,
+} from '@idv7lol/vehicle-signals';
 import { buildPieces } from '@idv7lol/theme-compiler';
 import { findComponent, resolveColor } from '@idv7lol/theme-engine';
 import { useProjectStore, useThemeForPanels } from '../store/project.js';
-import { fieldLabel, useT } from '../i18n/index.js';
+import { fieldLabel, profileName, useT } from '../i18n/index.js';
+import { MAX_COMPONENT_NAME, MAX_NOTES } from '../lib/limits.js';
 import { useUiStore } from '../store/ui.js';
-import { replaceImage } from '../lib/imageActions.js';
+import { importAssetOnly, replaceImage } from '../lib/imageActions.js';
 import { imageResolver, subscribeImages } from '../lib/imageStore.js';
 import { DESCRIPTORS, getPath, patchFor, type FieldDescriptor } from '../inspector/descriptors.js';
 import {
@@ -131,6 +138,7 @@ export function InspectorPanel(): JSX.Element {
         <textarea
           rows={3}
           value={c.notes ?? ''}
+          maxLength={MAX_NOTES}
           onChange={(e) => update(c.id, { notes: e.target.value } as Partial<Component>, false)}
           onBlur={() => useProjectStore.getState().setTheme(useProjectStore.getState().theme)}
         />
@@ -178,6 +186,7 @@ function CheckedText({
 /** Name, author and licence of the theme, shown when nothing is selected. */
 function ThemeDetails({ theme }: { theme: Theme }): JSX.Element {
   const t = useT();
+  const lang = useUiStore((s) => s.lang);
   const live = (patch: Partial<Theme>) =>
     useProjectStore.getState().setTheme({ ...useProjectStore.getState().theme, ...patch }, false);
   const begin = () => useProjectStore.getState().beginTxn();
@@ -214,6 +223,23 @@ function ThemeDetails({ theme }: { theme: Theme }): JSX.Element {
           onBlur={record}
         />
       </Field>
+      <Field label={t('inspector.carProfile')}>
+        <select
+          value={theme.vehicleProfile}
+          title={t('inspector.carProfileHint')}
+          onChange={(e) => commit({ vehicleProfile: e.target.value })}
+        >
+          {!getProfile(theme.vehicleProfile) && (
+            <option value={theme.vehicleProfile}>{theme.vehicleProfile}</option>
+          )}
+          {PROFILES.map((p) => (
+            <option key={p.id} value={p.id}>
+              {profileName(lang, p)}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <div className="hint">{t('inspector.carProfileHint')}</div>
       <Field label={t('inspector.version')}>
         <CheckedText
           value={theme.version}
@@ -413,6 +439,7 @@ function CommonSection({ comps, theme }: { comps: Component[]; theme: Theme }): 
             type="text"
             value={c.name ?? ''}
             placeholder={c.id}
+            maxLength={MAX_COMPONENT_NAME}
             onChange={(e) => update(c.id, { name: e.target.value } as Partial<Component>, false)}
             onBlur={() => useProjectStore.getState().setTheme(useProjectStore.getState().theme)}
           />
@@ -494,6 +521,53 @@ function CommonSection({ comps, theme }: { comps: Component[]; theme: Theme }): 
   );
 }
 
+/** The predictive needle of a needle or bar binding (binding.predict; absent = off). */
+function PredictFields({
+  b,
+  set,
+}: {
+  b: Binding;
+  set: (patch: Partial<Binding>) => void;
+}): JSX.Element {
+  const t = useT();
+  const on = !!b.predict?.enabled;
+  const lead = b.predict?.maxLeadMs ?? 400;
+  return (
+    <>
+      <Field label={t('inspector.predict')}>
+        <label title={t('inspector.predictHint')}>
+          <input
+            type="checkbox"
+            checked={on}
+            onChange={(e) =>
+              set({
+                predict: e.target.checked
+                  ? { ...(b.predict ?? { maxLeadMs: 400 }), enabled: true }
+                  : undefined,
+              })
+            }
+          />
+        </label>
+      </Field>
+      {on && (
+        <Field label={t('inspector.predictLead')}>
+          <input
+            type="range"
+            min={50}
+            max={2000}
+            step={50}
+            value={lead}
+            onChange={(e) =>
+              set({ predict: { ...b.predict!, maxLeadMs: parseInt(e.target.value, 10) } })
+            }
+          />
+          <span style={{ flex: 'none', width: 36, textAlign: 'right' }}>{lead}</span>
+        </Field>
+      )}
+    </>
+  );
+}
+
 function BindingSection({ c, theme }: { c: Component; theme: Theme }): JSX.Element | null {
   const t = useT();
   const update = useProjectStore((s) => s.updateComponent);
@@ -505,7 +579,9 @@ function BindingSection({ c, theme }: { c: Component; theme: Theme }): JSX.Eleme
     c.type === 'arc' ||
     c.type === 'image' ||
     c.type === 'clock' ||
-    c.type === 'status.panel'
+    c.type === 'map' ||
+    c.type === 'status.panel' ||
+    c.type === 'alert'
   )
     return null;
   const b = c.binding;
@@ -576,6 +652,7 @@ function BindingSection({ c, theme }: { c: Component; theme: Theme }): JSX.Eleme
               {b.smoothing.toFixed(2)}
             </span>
           </Field>
+          {(c.type === 'gauge.arc' || c.type === 'gauge.bar') && <PredictFields b={b} set={set} />}
           <Field label={t('inspector.fallback')}>
             <Select
               value={b.fallback}
@@ -607,6 +684,7 @@ function PropsSections({
   const sections = DESCRIPTORS[c.type];
   return (
     <>
+      {c.type === 'alert' && <div className="hint">{t('inspector.alertHint')}</div>}
       {sections.map((sec, i) => (
         <Section key={sec.title} title={fl(sec.title)} defaultOpen={i < 3}>
           {sec.fields.map((f) => (
@@ -650,6 +728,7 @@ function PropField({
             min={f.min}
             max={f.max}
             step={f.step}
+            integer={f.integer}
             onChange={onChange}
           />
         </Field>
@@ -702,6 +781,12 @@ function PropField({
       return (
         <Field label={fl(f.label)} hint={f.hint}>
           <StrokeInput value={value as never} onChange={onChange} theme={theme} />
+        </Field>
+      );
+    case 'asset':
+      return (
+        <Field label={fl(f.label)} hint={f.hint}>
+          <AssetPicker value={value as string | undefined} onChange={onChange} theme={theme} />
         </Field>
       );
     case 'textstyle':
@@ -989,5 +1074,47 @@ function AnimationsSection({
       </button>
       {clips.length === 0 && <div className="hint">{t('timeline.none')}</div>}
     </Section>
+  );
+}
+
+/** A still picture of the theme for a component (an icon, a needle), or a new one imported. */
+function AssetPicker({
+  value,
+  onChange,
+  theme,
+}: {
+  value: string | undefined;
+  onChange: (v: unknown) => void;
+  theme: Theme;
+}): JSX.Element {
+  const t = useT();
+  const ids = Object.entries(theme.assets)
+    .filter(([, a]) => a.type === 'image' && !a.animation)
+    .map(([id]) => id);
+  return (
+    <div className="row" style={{ display: 'flex', gap: 4 }}>
+      <select
+        value={value ?? ''}
+        onChange={(e) => onChange(e.target.value || undefined)}
+        style={{ flex: 1 }}
+      >
+        <option value="">{t('inspector.noPicture')}</option>
+        {ids.map((id) => (
+          <option key={id} value={id}>
+            {theme.assets[id]?.name ?? id}
+          </option>
+        ))}
+      </select>
+      <button
+        className="ghost"
+        onClick={() => {
+          void importAssetOnly().then((id) => {
+            if (id) onChange(id);
+          });
+        }}
+      >
+        {t('inspector.importPicture')}
+      </button>
+    </div>
   );
 }

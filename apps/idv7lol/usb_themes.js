@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { cleanOptions } = require('./options');
 
 const FORMAT = 1;
 const EXT = '.idv7pkg';
@@ -58,7 +59,7 @@ const isCount = (v) => isNum(v) && v >= 1 && Math.floor(v) === v;
 // Own keys only: a name like "constructor" must not find Object.prototype.
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const IMAGE_RE = /^images\/[A-Za-z0-9_.-]{1,96}\.rgba$/;
+const IMAGE_RE = /^images\/[A-Za-z0-9_.-]{1,96}\.(rgba|etc2|r8)$/;
 
 /** Why an animation's frame grid doesn't fit its atlas, or '' when it does. */
 function badSprite(sp, iw, ih) {
@@ -78,16 +79,161 @@ function fail(reason) {
 }
 
 /**
+ * Inflate a gzip file without ever holding more than `cap` bytes of what comes out: a file of a
+ * megabyte or two can inflate to gigabytes, and gunzipSync has no limit on Node 8. The file goes
+ * in slice by slice and no more is fed once the output passes the cap.
+ * cb(err, buffer); err.refused is set, with the reason as its message.
+ */
+function gunzipCapped(buf, cap, cb) {
+  const gz = zlib.createGunzip();
+  const parts = [];
+  let total = 0;
+  let done = false;
+  const end = (reason, out) => {
+    if (done) return;
+    done = true;
+    gz.removeAllListeners('data');
+    // Stopped early: no more goes in, and the stream is ended once it is back from the slice it
+    // is on (closing it from inside its own callback throws on Node 8). What it still gives out
+    // is dropped; the error the cut-off file then raises is caught by the listener below.
+    if (reason)
+      setImmediate(() => {
+        try {
+          gz.end();
+        } catch (_e) {
+          /* ended already */
+        }
+      });
+    if (!reason) return cb(null, out);
+    const e = new Error(reason);
+    e.refused = true;
+    return cb(e);
+  };
+  gz.on('data', (c) => {
+    total += c.length;
+    if (total > cap) end('package too large');
+    else parts.push(c);
+  });
+  gz.on('error', () => end('not a theme package (not gzip)'));
+  gz.on('end', () => end(null, Buffer.concat(parts, total)));
+  // 8 KiB of a file inflate to 8 MiB at the very most
+  const STEP = 8192;
+  let i = 0;
+  const feed = () => {
+    if (done) return;
+    if (i >= buf.length) {
+      gz.end();
+      return;
+    }
+    const more = gz.write(buf.slice(i, i + STEP));
+    i += STEP;
+    if (more) setImmediate(feed);
+    else gz.once('drain', feed);
+  };
+  feed();
+}
+
+/** The size a gzip file says it inflates to (its last four bytes), or -1 for a file too short. */
+function declaredSize(buf) {
+  return buf.length >= 18 ? buf.readUInt32LE(buf.length - 4) : -1;
+}
+
+const PREVIEW_MAX = 160;
+/** `sketch` adds the pictures' mosaic tiles to those (theme-compiler MOSAIC_MAX). */
+const SKETCH_MAX = PREVIEW_MAX + 900;
+const COLOUR_RE = /^(\$[a-z0-9-]{1,32}|#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?)$/;
+// how many numbers each shape of a sketch carries before its colour (a text is checked apart)
+const PREVIEW_SHAPES = { r: 5, o: 6, c: 3, a: 6, l: 5, m: 4 };
+
+/** A theme's sketch for the app's page (theme-compiler preview.ts) with anything odd left out. */
+function cleanPreview(list, max) {
+  if (!Array.isArray(list)) return [];
+  const num = (v) => isNum(v) && Math.abs(v) <= 8192;
+  return list.slice(0, max || PREVIEW_MAX).filter((p) => {
+    if (!Array.isArray(p) || typeof p[0] !== 'string') return false;
+    if (p[0] === 't')
+      return (
+        p.length === 8 &&
+        typeof p[1] === 'string' &&
+        p[1].length <= 24 &&
+        [p[2], p[3], p[4], p[6], p[7]].every(num) &&
+        p[4] > 0 &&
+        typeof p[5] === 'string' &&
+        COLOUR_RE.test(p[5])
+      );
+    const n = PREVIEW_SHAPES[p[0]];
+    return (
+      n !== undefined &&
+      p.length === n + 2 &&
+      p.slice(1, n + 1).every(num) &&
+      typeof p[n + 1] === 'string' &&
+      COLOUR_RE.test(p[n + 1])
+    );
+  });
+}
+
+/**
  * Read and check a package. Returns { meta, theme, images } with the theme's
  * shaders filled in from `shaders`, or throws an Error whose message says why.
+ * `inflated` is the package's JSON when the caller inflated it already (the USB watcher does,
+ * with gunzipCapped); without it the file is inflated here in one go, so only for files whose
+ * own header says they stay under the limit.
  */
-function readPackage(buf, opts) {
+const UNIT_GROUPS = ['speed', 'temperature', 'pressure'];
+
+/** A theme's `units` with every piece checked, or undefined. */
+function cleanUnits(theme, shaders, inside) {
+  const units = theme.units;
+  if (!units || typeof units !== 'object' || Array.isArray(units)) return undefined;
+  const base = {};
+  theme.pieces.forEach((p) => {
+    base[p.key] = p;
+  });
+  const out = {};
+  const taken = {};
+  let ok = true;
+  UNIT_GROUPS.forEach((g) => {
+    const set = units[g];
+    if (set === undefined) return;
+    if (!set || typeof set !== 'object' || Array.isArray(set)) {
+      ok = false;
+      return;
+    }
+    Object.keys(set).forEach((key) => {
+      const p = set[key];
+      const b = has(base, key) ? base[key] : null;
+      if (
+        !b ||
+        has(taken, key) ||
+        !p ||
+        typeof p !== 'object' ||
+        p.key !== key ||
+        p.shader !== b.shader ||
+        !has(shaders, p.shader) ||
+        !p.statics ||
+        typeof p.statics !== 'object' ||
+        !inside(p) ||
+        JSON.stringify(p.texture === undefined ? null : p.texture) !==
+          JSON.stringify(b.texture === undefined ? null : b.texture)
+      )
+        ok = false;
+      taken[key] = true;
+    });
+    out[g] = set;
+  });
+  return ok && Object.keys(out).length ? out : undefined;
+}
+
+function readPackage(buf, opts, inflated) {
   if (buf.length > LIMITS.fileBytes) fail('file too large');
-  let json;
-  try {
-    json = zlib.gunzipSync(buf);
-  } catch (_e) {
-    fail('not a theme package (not gzip)');
+  let json = inflated;
+  if (!json) {
+    if (declaredSize(buf) > LIMITS.jsonBytes) fail('package too large');
+    try {
+      json = zlib.gunzipSync(buf);
+    } catch (_e) {
+      fail('not a theme package (not gzip)');
+    }
   }
   if (json.length > LIMITS.jsonBytes) fail('package too large');
   let pkg;
@@ -146,6 +292,11 @@ function readPackage(buf, opts) {
       fail('image ' + i + ' has a bad file name');
     if (!inside(img)) fail('image ' + i + ' is outside the panel');
     if (!isCount(img.iw) || !isCount(img.ih)) fail('image ' + i + ' has no size');
+    // An animation's atlas may come as etc2rgba blocks (a byte a pixel, whole 4x4 blocks).
+    const etc2 = img.format === 'etc2rgba';
+    if (img.format !== undefined && !etc2) fail('image ' + i + ' has an unknown format');
+    if (etc2 && (!img.sprite || img.iw % 4 || img.ih % 4))
+      fail('image ' + i + ' is not a whole number of ETC2 blocks');
     if (img.sprite) {
       sprites++;
       if (img.iw > LIMITS.atlasSide || img.ih > LIMITS.atlasSide)
@@ -160,12 +311,44 @@ function readPackage(buf, opts) {
     const b64 = data[img.file];
     if (typeof b64 !== 'string') fail('image ' + i + ' has no pixels');
     const px = Buffer.from(b64, 'base64');
-    if (px.length !== img.iw * img.ih * 4) fail('image ' + i + ' has the wrong size');
-    pixelBytes += px.length;
+    if (px.length !== img.iw * img.ih * (etc2 ? 1 : 4)) fail('image ' + i + ' has the wrong size');
+    // cluster-render charges uncompressed pixels twice, compressed ones once
+    pixelBytes += etc2 ? px.length : 2 * px.length;
     images[img.file] = px;
   });
+  // Pictures layers sample (a custom icon's mask, a needle of your own): R8 or RGBA8, uncompressed.
+  let textures = 0;
+  theme.pieces.forEach((p, i) => {
+    const t = p.texture;
+    if (t === undefined) return;
+    textures++;
+    if (!t || typeof t.file !== 'string' || !IMAGE_RE.test(t.file))
+      fail('layer ' + i + ' has a bad picture name');
+    if (t.format !== 'r8' && t.format !== 'rgba8')
+      fail('layer ' + i + ' has a picture of no known format');
+    if (!isCount(t.w) || !isCount(t.h) || t.w > 1024 || t.h > 1024)
+      fail('layer ' + i + ' has a picture of a bad size');
+    if (t.sampler !== 'u_mask' && t.sampler !== 'u_tex')
+      fail('layer ' + i + ' samples an unknown picture');
+    const b64 = data[t.file];
+    if (typeof b64 !== 'string') fail('layer ' + i + ' has no picture');
+    const px = Buffer.from(b64, 'base64');
+    if (px.length !== t.w * t.h * (t.format === 'r8' ? 1 : 4))
+      fail('layer ' + i + ' has a picture of the wrong size');
+    pixelBytes += 2 * px.length;
+    images[t.file] = px;
+  });
+  if (sprites + textures > LIMITS.sprites)
+    fail('more than ' + LIMITS.sprites + ' animations, custom icons and needle pictures');
   if (sprites > LIMITS.sprites) fail('more than ' + LIMITS.sprites + ' animations');
   if (pixelBytes > LIMITS.pixelBytes) fail('images use too much renderer memory');
+
+  // The pieces for other units (theme-compiler types.ts `units`): each takes the place of the
+  // piece with its key, so it must be the same kind of layer and pass the same checks. Anything
+  // else and the theme is installed without them, shown as drawn.
+  theme.units = cleanUnits(theme, opts.shaders, inside);
+  // Options inside the theme (options.js): checked the same way, else shown at their defaults.
+  theme.options = cleanOptions(theme, opts.shaders, inside);
 
   // Fonts: the ones this app ships; anything else falls back to the first.
   const fonts = (Array.isArray(theme.fonts) ? theme.fonts : []).filter(
@@ -173,6 +356,8 @@ function readPackage(buf, opts) {
   );
   theme.fonts = fonts.length ? fonts : opts.fonts.slice(0, 1);
   theme.shaders = shaders;
+  theme.preview = cleanPreview(theme.preview).filter((p) => p[0] !== 'm');
+  theme.sketch = cleanPreview(theme.sketch, SKETCH_MAX);
 
   return {
     meta: {
@@ -205,11 +390,54 @@ function rmrf(p) {
   } else fs.unlinkSync(p);
 }
 
+const RESTART = 'Restart the head unit and plug the stick in again.';
+
+/**
+ * Why a theme could not be written, in words for the page: the system's own text
+ * ("EACCES: permission denied, mkdir '/var/...'") says little there and goes to the log.
+ */
+function storageReason(e) {
+  const code = (e && e.code) || 'error';
+  if (code === 'ENOSPC') return 'no space left on the head unit (ENOSPC)';
+  if (code === 'EROFS') return "the head unit's storage is read-only right now (EROFS). " + RESTART;
+  if (code === 'EGONE')
+    return "the app's data folder is gone, as after an update of the app. " + RESTART;
+  return 'the app cannot write to its data folder (' + code + '). ' + RESTART;
+}
+
 /** The themes installed in the app's data folder. */
 class ThemeLibrary {
   constructor(opts) {
+    this.root = opts.dataDir;
     this.dir = path.join(opts.dataDir, 'themes');
     this.log = opts.log;
+  }
+
+  /**
+   * '' when the data folder takes a file, else why not (storageReason). An app left running
+   * from an install that an update replaced has no folder any more; nothing is made above it.
+   */
+  storage() {
+    try {
+      this._root();
+      const probe = path.join(this.root, '.write-test-' + process.pid);
+      fs.writeFileSync(probe, '');
+      fs.unlinkSync(probe);
+      return '';
+    } catch (e) {
+      return storageReason(e);
+    }
+  }
+
+  /** The data folder itself: made when only it is missing, never the folders above it. */
+  _root() {
+    if (fs.existsSync(this.root)) return;
+    if (!fs.existsSync(path.dirname(this.root))) {
+      const e = new Error('data folder gone: ' + this.root);
+      e.code = 'EGONE';
+      throw e;
+    }
+    fs.mkdirSync(this.root);
   }
 
   /** [{ key, id, name, author, version, hash }], sorted by name. */
@@ -244,6 +472,16 @@ class ThemeLibrary {
     const replacing = fs.existsSync(path.join(this.dir, id));
     if (!replacing && this.list().length >= LIMITS.themes)
       fail('already ' + LIMITS.themes + ' themes installed');
+    try {
+      return this._write(checked, hash, source, id);
+    } catch (e) {
+      if (this.log) this.log.warn('usb: could not save ' + id + ': ' + ((e && e.message) || e));
+      return fail(storageReason(e));
+    }
+  }
+
+  _write(checked, hash, source, id) {
+    this._root();
     mkdirp(this.dir);
     const tmp = path.join(this.dir, '.tmp-' + id);
     rmrf(tmp);
@@ -358,39 +596,77 @@ class UsbWatcher {
     this.timer = null;
   }
 
-  /** One look at the sticks; returns this round's results (empty when nothing new). */
-  tick() {
+  /**
+   * One look at the sticks. New packages are read and inflated a piece at a time, so a large or
+   * a bad one never stalls the cluster; `onChange(results)` is called once this round's files are
+   * all installed or refused (never from inside tick itself). `done(results)`, if given, is
+   * called at the end of every round, with an empty list when there was nothing new. Returns how
+   * many files it took up.
+   */
+  tick(done) {
     const o = this.opts;
-    const results = [];
     const present = {};
+    const fresh = [];
     findPackages(this.roots).forEach((p) => {
       const mark = p.size + ':' + p.mtime;
       present[p.file] = mark;
       if (this.seen[p.file] === mark) return;
       this.seen[p.file] = mark;
-      const name = path.basename(p.file);
-      try {
-        const buf = fs.readFileSync(p.file);
-        const hash = crypto.createHash('sha256').update(buf).digest('hex');
-        if (o.library.has(hash)) return;
-        const checked = readPackage(buf, o);
-        const meta = o.library.install(checked, hash, 'usb');
-        results.push({ file: name, ok: true, theme: meta });
-        if (o.log) o.log.info('usb: installed ' + meta.id + ' ' + meta.version + ' from ' + name);
-      } catch (e) {
-        results.push({ file: name, ok: false, reason: e.message });
-        if (o.log) o.log.warn('usb: ' + name + ' refused: ' + e.message);
-      }
+      fresh.push(p);
     });
     // forget files that went away, so the same stick is read again next time
     Object.keys(this.seen).forEach((f) => {
       if (!present[f]) delete this.seen[f];
     });
-    if (results.length) {
-      this.last = { at: Date.now(), results };
-      if (o.onChange) o.onChange(results);
+    if (!fresh.length) {
+      if (done) done([]);
+      return 0;
     }
-    return results;
+    const results = [];
+    let left = fresh.length;
+    const settle = () => {
+      if (--left) return;
+      if (results.length) {
+        this.last = { at: Date.now(), results };
+        try {
+          if (o.onChange) o.onChange(results);
+        } catch (e) {
+          if (o.log) o.log.warn('usb: ' + ((e && e.stack) || e));
+        }
+      }
+      if (done) done(results);
+    };
+    fresh.forEach((p) => {
+      const name = path.basename(p.file);
+      const refuse = (reason) => {
+        results.push({ file: name, ok: false, reason });
+        if (o.log) o.log.warn('usb: ' + name + ' refused: ' + reason);
+        settle();
+      };
+      // the size first: a file over the limit is never read
+      if (p.size > LIMITS.fileBytes) return refuse('file too large');
+      let buf;
+      let hash;
+      try {
+        buf = fs.readFileSync(p.file);
+        hash = crypto.createHash('sha256').update(buf).digest('hex');
+      } catch (e) {
+        return refuse(e.message);
+      }
+      if (o.library.has(hash)) return settle();
+      return gunzipCapped(buf, LIMITS.jsonBytes, (err, json) => {
+        if (err) return refuse(err.message);
+        try {
+          const meta = o.library.install(readPackage(buf, o, json), hash, 'usb');
+          results.push({ file: name, ok: true, theme: meta });
+          if (o.log) o.log.info('usb: installed ' + meta.id + ' ' + meta.version + ' from ' + name);
+        } catch (e) {
+          return refuse(e.message);
+        }
+        return settle();
+      });
+    });
+    return fresh.length;
   }
 }
 
@@ -401,6 +677,8 @@ module.exports = {
   LIMITS,
   MEDIA_ROOTS,
   compareVersions,
+  gunzipCapped,
+  cleanPreview,
   readPackage,
   findPackages,
   ThemeLibrary,
